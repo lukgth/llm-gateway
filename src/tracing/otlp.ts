@@ -86,7 +86,13 @@ function attrsFor(cfg: OtlpConfig, span: SpanDraft): Attrs {
           ? "ERROR"
           : "DEFAULT",
   };
-  const user = a["gateway.api_key_name"] ?? a["gateway.api_key_id"];
+  // Langfuse groups traces and cost by user: attribute the human behind the
+  // key, not the key/client name (already carried by tags and metadata).
+  const user =
+    a["gateway.user_id"] ??
+    a["gateway.key_owner"] ??
+    a["gateway.api_key_name"] ??
+    a["gateway.api_key_id"];
   if (user !== undefined) attrs["langfuse.user.id"] = user;
   if (a["session.id"] !== undefined)
     attrs["langfuse.session.id"] = a["session.id"];

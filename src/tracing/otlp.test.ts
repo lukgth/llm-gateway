@@ -108,6 +108,38 @@ test("OTLP encodes typed attributes, hierarchy and backend-specific metadata", (
   );
 });
 
+test("Langfuse user attribution prefers the owning user over the key name", () => {
+  const span = (attrs: SpanDraft["attributes"]): SpanDraft => ({
+    traceId: randomHex(16),
+    spanId: randomHex(8),
+    kind: "server",
+    name: "model",
+    startMs: 1780000000000,
+    durationMs: 5,
+    attributes: attrs,
+    status: { ok: true },
+  });
+  const userId = (attrs: SpanDraft["attributes"]) => {
+    const encoded = encodeSpans(cfg, [span(attrs)]).resourceSpans[0]
+      .scopeSpans[0].spans[0].attributes;
+    return encoded.find(({ key }) => key === "langfuse.user.id")?.value
+      .stringValue;
+  };
+  const key = { "gateway.api_key_id": "k1", "gateway.api_key_name": "omp" };
+  assert.equal(
+    userId({
+      ...key,
+      "gateway.user_id": "u1",
+      "gateway.key_owner": "v",
+    }),
+    "u1",
+  );
+  assert.equal(userId({ ...key, "gateway.key_owner": "v" }), "v");
+  assert.equal(userId(key), "omp");
+  assert.equal(userId({ "gateway.api_key_id": "k1" }), "k1");
+  assert.equal(userId({ "gateway.client": "omp" }), undefined);
+});
+
 test("session ID prefers structured metadata and falls back past empty values", () => {
   assert.equal(
     sessionIdFrom({
