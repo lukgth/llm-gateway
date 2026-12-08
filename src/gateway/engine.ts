@@ -74,12 +74,14 @@ import {
 import { SseUsageObserver } from "./sse-usage";
 import { requestJson, type JsonResponse } from "./http";
 import { detectWebTools } from "../web-tools/tools";
-import { runWebToolLoop } from "../web-tools/loop";
+import { runWebToolLoop, type LoopResult } from "../web-tools/loop";
 import { getWebProvider, DEFAULT_PROVIDER } from "../web-tools/backends";
 import { chatRequestToMessages } from "../formats/converters/chat-messages";
 import { stripInvisible } from "../utils";
 import { readResponseUsage } from "../formats/tokens";
 import { listProviders } from "../repo/providers";
+import { appendAttempt, buildTraceSpans } from "../tracing/span";
+import type { TraceSink } from "../tracing/types";
 import { addUsage, subtractUsage, addBreakdown } from "../repo/usage";
 import { insertRequestLog, throttleLogError } from "../repo/request-logs";
 import { getPricingByAlias, computeCostUsd } from "../repo/pricing";
@@ -178,6 +180,7 @@ export class ForwardingEngine {
   /** Whether committed responses carry `x-gateway-provider`. Mirrors the
    *  providerHeaderEnabled setting; kept in sync by GatewayRouter.reload(). */
   private providerHeaderEnabled = false;
+  private traceSink: TraceSink | null = null;
 
   constructor(
     private readonly db: DB,
@@ -198,6 +201,10 @@ export class ForwardingEngine {
   /** Apply the providerHeaderEnabled setting to new responses. */
   setProviderHeaderEnabled(enabled: boolean): void {
     this.providerHeaderEnabled = enabled;
+  }
+
+  setTraceSink(sink: TraceSink | null): void {
+    this.traceSink = sink;
   }
 
   /** Stamp the serving provider's name onto a final response-header table,
@@ -461,8 +468,9 @@ export class ForwardingEngine {
     // Distill the client request once, up front, from the already-parsed body
     // (no extra buffering). Captured for every attempt's log row. When debug is
     // on, stamp a short correlation id that enables the per-transformation trace.
-    if (ctx.debug) {
-      ctx.reqId = shortId();
+    if (ctx.debug) ctx.reqId = shortId();
+    ctx.capture = ctx.debug || ctx.trace?.captureContent === true;
+    if (ctx.capture) {
       try {
         ctx.debugRequest = captureRequest(ctx.requestBody);
       } catch {
@@ -495,6 +503,8 @@ export class ForwardingEngine {
       // request cleanly instead of letting the rejection escape to a 500.
       this.logger.error("build_chain_failed", { err: (err as Error).message });
       this.finish502(res, "Gateway could not resolve the provider chain.");
+      // No usage can be observed - release the projected debit now.
+      this.settleUsage(ctx, null, {});
       this.recordLog(
         ctx,
         null,
@@ -512,6 +522,8 @@ export class ForwardingEngine {
     if (chain.length === 0) {
       this.logger.error("no_providers", { model: ctx.alias });
       this.finish502(res, "No provider is configured for this model.");
+      // No usage can be observed - release the projected debit now.
+      this.settleUsage(ctx, null, {});
       this.recordLog(
         ctx,
         null,
@@ -656,7 +668,12 @@ export class ForwardingEngine {
       let normalAttempts = 0; // genuine failures - bounded by `attempts`
       let creditRotations = 0; // free credit-driven rotations - bounded by cap
       while (true) {
-        if (res.headersSent || res.writableEnded) return;
+        if (res.headersSent || res.writableEnded) {
+          // The client is gone (or the response already completed elsewhere),
+          // so no usage will ever be observed - release the projected debit.
+          this.settleUsage(ctx, null, {});
+          return;
+        }
         const pick = this.keyHealth.select(
           entry.provider.id,
           providerKeys,
@@ -689,6 +706,7 @@ export class ForwardingEngine {
             continue;
           }
         }
+        const attemptStartedAt = ctx.trace ? Date.now() : 0;
         const result = await this.attemptOnce(
           req,
           res,
@@ -698,7 +716,30 @@ export class ForwardingEngine {
           startedAt,
           pick,
           managedCredential,
+          attemptStartedAt,
         );
+        if (ctx.trace && !result.deferred) {
+          appendAttempt(ctx.trace, {
+            providerId: entry.provider.id,
+            providerName: entry.provider.name,
+            upstreamModel: entry.upstreamModel,
+            keyMask:
+              result.keyMask ??
+              managedCredential?.mask ??
+              (pick ? maskProviderKey(pick.key) : null),
+            status: result.status ?? null,
+            outcome: result.skipProvider
+              ? "skipped"
+              : result.committed &&
+                  (result.status ?? 0) >= 200 &&
+                  (result.status ?? 0) < 300
+                ? "ok"
+                : "error",
+            error: result.reason ?? result.error ?? null,
+            startedAtMs: attemptStartedAt,
+            durationMs: Date.now() - attemptStartedAt,
+          });
+        }
 
         // The pre-flight count_tokens gate found the input over this provider's
         // context window (Claude Code Sonnet 4.6 → 200k). Not a key problem:
@@ -998,7 +1039,7 @@ export class ForwardingEngine {
     // Stamp the selected hop's upstream model onto it so the snapshot agrees
     // with the row's `upstream_model` column instead of showing the client
     // alias (which is what the client sent, not what was attempted).
-    if (ctx.debug && first) {
+    if (ctx.capture && first) {
       try {
         ctx.debugRequest = captureRequest({
           ...ctx.requestBody,
@@ -1093,6 +1134,7 @@ export class ForwardingEngine {
     managedCredential?: Awaited<
       ReturnType<ProviderCredentialService["resolveManaged"]>
     >,
+    attemptStartedAt = 0,
   ): Promise<AttemptResult> {
     const { provider, upstreamModel } = entry;
     const keyHash = pick?.keyHash ?? null;
@@ -1196,7 +1238,7 @@ export class ForwardingEngine {
       // wins, matching the provider the log row attributes. Never throws into
       // the attempt. Both recordLog sites (buffered + streaming settle) read
       // ctx.debugRequest, so this flows to both with no signature change.
-      if (ctx.debug) {
+      if (ctx.capture) {
         try {
           ctx.debugRequest = captureRequest(built.body);
         } catch {
@@ -1327,6 +1369,7 @@ export class ForwardingEngine {
             attemptCtx,
             headers,
             { hash: keyHash, mask: keyMask },
+            attemptStartedAt,
           ).then(resolve, (err) =>
             resolve({ committed: false, reason: err.message }),
           );
@@ -1461,6 +1504,7 @@ export class ForwardingEngine {
     attemptCtx: TransformCtx,
     requestHeaders: Record<string, string | string[] | undefined>,
     upstreamKey: { hash: string | null; mask: string | null },
+    attemptStartedAt: number,
   ): Promise<AttemptResult> {
     const status = upRes.statusCode || 502;
     const headers = upRes.headers || {};
@@ -1867,6 +1911,7 @@ export class ForwardingEngine {
         startedAt,
         attemptCtx,
         upstreamKey,
+        attemptStartedAt,
       );
       return { committed: true, deferred: true, status };
     }
@@ -1941,14 +1986,20 @@ export class ForwardingEngine {
     this.pipeThrough(
       upRes,
       res,
+      ctx,
       status,
       effectiveHeaders,
       route.clientFmt,
       provider,
+      upstreamModel,
+      upstreamKey,
+      startedAt,
       provider.catalogId === "claude-code",
+      attemptStartedAt,
     );
     return {
       committed: true,
+      deferred: true,
       status,
       inputTokens: ctx.inputTokens,
       outputTokens: null,
@@ -1973,7 +2024,22 @@ export class ForwardingEngine {
     startedAt: number,
     attemptCtx: TransformCtx,
     upstreamKey: { hash: string | null; mask: string | null },
+    attemptStartedAt: number,
   ): void {
+    const traceAttempt = (error: string | null) => {
+      if (!ctx.trace) return;
+      appendAttempt(ctx.trace, {
+        providerId: provider.id,
+        providerName: provider.name,
+        upstreamModel,
+        keyMask: upstreamKey.mask,
+        status,
+        outcome: error ? "error" : "ok",
+        error,
+        startedAtMs: attemptStartedAt,
+        durationMs: Date.now() - attemptStartedAt,
+      });
+    };
     attemptCtx.respHeaders = seedResponseHeaders(headers, {
       stripEncoding: true,
     });
@@ -2019,6 +2085,7 @@ export class ForwardingEngine {
       }
       upRes.resume();
       this.settleUsage(ctx, provider, {});
+      traceAttempt("stream conversion unsupported");
       this.recordLog(
         ctx,
         provider,
@@ -2040,7 +2107,9 @@ export class ForwardingEngine {
     // PROVIDER-native SSE bytes (before any format bridge mangles field names)
     // without altering the stream. When debug is on it also accumulates the
     // response text + tool calls - still per-event, never buffering the stream.
-    const usageObserver = new SseUsageObserver({ capture: ctx.debug });
+    const usageObserver = new SseUsageObserver({
+      capture: ctx.capture === true,
+    });
 
     const anthropicClient = route.clientFmt === "messages";
     const ping = anthropicClient
@@ -2107,7 +2176,7 @@ export class ForwardingEngine {
       const usage = usageObserver.usage(ctx.inputTokens);
       this.settleUsage(ctx, provider, usage);
       let debugResponse: string | null = null;
-      if (ctx.debug) {
+      if (ctx.capture) {
         const summary = usageObserver.responseSummary();
         if (summary) {
           try {
@@ -2117,6 +2186,7 @@ export class ForwardingEngine {
           }
         }
       }
+      traceAttempt(error);
       this.recordLog(
         ctx,
         provider,
@@ -2313,7 +2383,7 @@ export class ForwardingEngine {
 
     // Debug capture: distill the response (text + tool calls + stop reason)
     // from the PROVIDER-shape body before any bridging.
-    const debugResponse = ctx.debug ? safeCaptureResponse(parsed) : undefined;
+    const debugResponse = ctx.capture ? safeCaptureResponse(parsed) : undefined;
 
     // Fresh per-attempt response headers. Existing onResponse hooks may inspect
     // and mutate this table before the client response is committed.
@@ -2368,12 +2438,54 @@ export class ForwardingEngine {
   private pipeThrough(
     upRes: IncomingMessage,
     res: Response,
+    ctx: ForwardContext,
     status: number,
     headers: IncomingMessage["headers"],
     clientFmt: Route["clientFmt"],
     provider: Provider,
+    upstreamModel: string,
+    upstreamKey: { hash: string | null; mask: string | null },
+    startedAt: number,
     bareHeaders = false,
+    attemptStartedAt = 0,
   ): void {
+    const traceAttempt = (error: string | null) => {
+      if (!ctx.trace) return;
+      appendAttempt(ctx.trace, {
+        providerId: provider.id,
+        providerName: provider.name,
+        upstreamModel,
+        keyMask: upstreamKey.mask,
+        status,
+        outcome: error ? "error" : "ok",
+        error,
+        startedAtMs: attemptStartedAt,
+        durationMs: Date.now() - attemptStartedAt,
+      });
+    };
+    // Deferred settlement: like streamConvert, usage + the request log are
+    // committed when the pipeline ends, so a mid-stream failure (or client
+    // abort) is attributed instead of vanishing behind a header-time commit.
+    const settle = (error: string | null) => {
+      this.settleUsage(ctx, provider, { input: ctx.inputTokens });
+      // Append the attempt BEFORE recordLog: recordLog emits the whole span
+      // batch, and the attempt must be part of it (mirrors streamConvert).
+      traceAttempt(error);
+      this.recordLog(
+        ctx,
+        provider,
+        upstreamModel,
+        status,
+        ctx.inputTokens || null,
+        null,
+        null,
+        null,
+        error,
+        startedAt,
+        null,
+        upstreamKey,
+      );
+    };
     const seeded = filteredHeaders(headers);
     const out = bareHeaders ? bareResponseHeaders(seeded) : seeded;
     this.stampProvider(out, provider);
@@ -2404,10 +2516,13 @@ export class ForwardingEngine {
     // frame to send, and a raw truncation is the correct passthrough behavior.
     if (!isSse) {
       streamPipeline([upRes, res], (err) => {
-        if (!err) return;
-        const e = err as NodeJS.ErrnoException;
-        if (e.code !== "ERR_STREAM_PREMATURE_CLOSE")
+        if (err) {
+          const e = err as NodeJS.ErrnoException;
+          settle(e.message);
           this.logger.warn("pipe_stream_error", { err: e.message });
+        } else {
+          settle(null);
+        }
         try {
           if (!res.writableEnded) res.end();
         } catch {
@@ -2436,6 +2551,7 @@ export class ForwardingEngine {
     streamPipeline([upRes, ...stages, clientSink], (err) => {
       res.off("close", onClientClose);
       if (!err) {
+        settle(null);
         try {
           if (!res.writableEnded) res.end();
         } catch {
@@ -2451,6 +2567,7 @@ export class ForwardingEngine {
         e.code === "ERR_STREAM_PREMATURE_CLOSE" && clientGone;
       if (!routineAbort)
         this.logger.warn("pipe_stream_error", { err: e.message });
+      settle(routineAbort ? "client disconnected" : e.message);
       if (!clientGone) {
         try {
           res.write(
@@ -2513,14 +2630,19 @@ export class ForwardingEngine {
       cacheWrite?: number;
     },
   ): void {
+    // Release the reservation at most once: zeroing it here makes every later
+    // settle (the streaming pipeline's, the router's response-close net) a
+    // no-op instead of a second subtraction. A failure path that never
+    // settles used to leave the projected debit on the counter until midnight.
+    const reserved = ctx.reservedTokens;
+    ctx.reservedTokens = 0;
     if (!ctx.apiKey) return;
     // These are raw better-sqlite3 writes; a transient DB error must not escape
     // - several callers run in stream/end callbacks where a throw would be an
     // uncaught exception. Accounting drift on a rare write failure is acceptable.
     try {
       // 1) Release the reservation so it can't linger on the daily counter.
-      if (ctx.reservedTokens > 0)
-        subtractUsage(this.db, ctx.apiKey.id, ctx.reservedTokens);
+      if (reserved > 0) subtractUsage(this.db, ctx.apiKey.id, reserved);
       // 2) Apply the actual usage (realized input + output). Missing pieces
       //    already fell back to estimates upstream (streaming observer /
       //    buffered read). `usage.input` is TOTAL input including cached
@@ -2834,6 +2956,22 @@ export class ForwardingEngine {
       };
     }
 
+    const attemptStartedAt = ctx.trace ? Date.now() : 0;
+    const traceAttempt = (status: number | null, error: string | null) => {
+      if (!ctx.trace) return;
+      appendAttempt(ctx.trace, {
+        providerId: provider.id,
+        providerName: provider.name,
+        upstreamModel,
+        keyMask:
+          managedCredential?.mask ?? (pick ? maskProviderKey(pick.key) : null),
+        status,
+        outcome: error ? "error" : "ok",
+        error,
+        startedAtMs: attemptStartedAt,
+        durationMs: Date.now() - attemptStartedAt,
+      });
+    };
     let res: JsonResponse;
     try {
       res = await requestJson({
@@ -2845,6 +2983,7 @@ export class ForwardingEngine {
         agent: dispatchAgent(provider.proxy, upstreamUrl.protocol === "https:"),
       });
     } catch (err) {
+      traceAttempt(null, (err as Error).message);
       return {
         ok: false,
         status: 502,
@@ -2852,6 +2991,10 @@ export class ForwardingEngine {
         retryable: true,
       };
     }
+    traceAttempt(
+      res.status,
+      res.status >= 200 && res.status < 300 ? null : `HTTP ${res.status}`,
+    );
 
     const captureClaudeUsage = () => {
       if (!pick || provider.catalogId !== "claude-code") return;
@@ -3197,11 +3340,7 @@ export class ForwardingEngine {
       apiKey: cfg.apiKey || null,
     });
 
-    let result: {
-      status: number;
-      usage: StreamUsageLike;
-      error: string | null;
-    };
+    let result: LoopResult;
     try {
       result = await runWebToolLoop(req, res, ctx, present, {
         engine: this,
@@ -3232,7 +3371,7 @@ export class ForwardingEngine {
       result.usage.cacheWrite ?? null,
       result.error ?? null,
       startedAt,
-      null,
+      result.response ? safeCaptureResponse(result.response) : null,
     );
   }
 
@@ -3256,13 +3395,54 @@ export class ForwardingEngine {
     },
   ): void {
     try {
-      const costUsd = computeCostUsd(
-        getPricingByAlias(this.db, ctx.alias),
-        inputTokens,
-        outputTokens,
-        cachedTokens,
-        cacheWriteTokens,
-      );
+      // Token and cost figures describe what a successful request actually
+      // consumed. On failure the callers hand us the pre-flight estimate
+      // (ctx.inputTokens) and no provider usage was observed - so writing it
+      // would book phantom tokens and spend the key was never charged for.
+      // Failed rows carry status + error only; the dashboard aggregates rely
+      // on this.
+      const ok = status !== null && status >= 200 && status < 300;
+      const inTokens = ok ? inputTokens : null;
+      const outTokens = ok ? outputTokens : null;
+      const cached = ok ? cachedTokens : null;
+      const cacheWrite = ok ? cacheWriteTokens : null;
+      const costUsd = ok
+        ? computeCostUsd(
+            getPricingByAlias(this.db, ctx.alias),
+            inTokens,
+            outTokens,
+            cached,
+            cacheWrite,
+          )
+        : null;
+      if (this.traceSink && ctx.trace) {
+        try {
+          // Guarded even with no sink configured: a later safety net must see
+          // emitted=true and skip, not re-enqueue into a replaced sink.
+          ctx.trace.emitted = true;
+          this.traceSink.enqueue(
+            buildTraceSpans(ctx, {
+              providerId: provider?.id ?? null,
+              providerName: provider?.name ?? null,
+              upstreamModel,
+              status,
+              inputTokens: inTokens,
+              outputTokens: outTokens,
+              cachedTokens: cached,
+              cacheWriteTokens: cacheWrite,
+              costUsd,
+              error,
+              latencyMs: Date.now() - ctx.trace.startedAtMs,
+              requestContent: ctx.debugRequest ?? null,
+              responseContent: debugResponse ?? null,
+            }),
+          );
+        } catch (err) {
+          this.logger.warn("trace_emit_failed", {
+            err: (err as Error).message,
+          });
+        }
+      }
       insertRequestLog(this.db, {
         apiKeyId: ctx.apiKey?.id ?? null,
         apiKeyName: ctx.apiKey?.name ?? null,
@@ -3274,10 +3454,10 @@ export class ForwardingEngine {
         upstreamKeyHash: upstreamKey.hash,
         upstreamKeyMask: upstreamKey.mask,
         status,
-        inputTokens,
-        outputTokens,
-        cachedTokens,
-        cacheWriteTokens,
+        inputTokens: inTokens,
+        outputTokens: outTokens,
+        cachedTokens: cached,
+        cacheWriteTokens: cacheWrite,
         latencyMs: startedAt ? Date.now() - startedAt : null,
         client: ctx.client,
         path: ctx.clientPath,

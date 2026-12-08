@@ -43,6 +43,8 @@ import type {
   TestModelResult,
   ExposedModelTestResult,
   Settings,
+  TracingStatus,
+  TracingTestResult,
   UpstreamModelsResponse,
   UsageBreakdownRow,
   UsageResponse,
@@ -489,6 +491,9 @@ export const api = {
   getSettings: () => req<Settings>("/api/settings"),
   updateSettings: (input: Partial<Settings>) =>
     req<Settings>("/api/settings", json("PUT", input)),
+  tracingStatus: () => req<TracingStatus>("/api/settings/tracing"),
+  testTrace: () =>
+    req<TracingTestResult>("/api/settings/tracing/test", json("POST")),
   changePassword: (password: string) =>
     req<{ ok: boolean }>("/api/settings/password", json("POST", { password })),
 

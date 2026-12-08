@@ -121,7 +121,8 @@ export function CapabilitiesEditor({
   const KNOWN = FLAGS.map((f) => f.key) as string[];
   const extras = Object.fromEntries(
     Object.entries(importedCaps).filter(
-      ([k, v]) => !KNOWN.includes(k) && k !== "thinking" && k !== "effort" && v != null,
+      ([k, v]) =>
+        !KNOWN.includes(k) && k !== "thinking" && k !== "effort" && v != null,
     ),
   );
   const caps: ModelCapabilities = {
@@ -140,19 +141,24 @@ export function CapabilitiesEditor({
     thinking: {
       ...DEFAULT_CAPABILITIES.thinking,
       ...importedCaps.thinking,
-      types: { ...DEFAULT_CAPABILITIES.thinking.types, ...importedCaps.thinking?.types },
+      types: {
+        ...DEFAULT_CAPABILITIES.thinking.types,
+        ...importedCaps.thinking?.types,
+      },
     },
     effort: {
       ...DEFAULT_CAPABILITIES.effort,
       ...importedCaps.effort,
       ...Object.fromEntries(
-        EFFORTS.map((k) => [k, importedCaps.effort?.[k] ?? DEFAULT_CAPABILITIES.effort[k]]),
+        EFFORTS.map((k) => [
+          k,
+          importedCaps.effort?.[k] ?? DEFAULT_CAPABILITIES.effort[k],
+        ]),
       ),
     },
   };
 
-  const flagOn = (k: keyof ModelCapabilities) =>
-    caps[k]?.supported ?? false;
+  const flagOn = (k: keyof ModelCapabilities) => caps[k]?.supported ?? false;
   const setFlag = (k: keyof ModelCapabilities, v: boolean) =>
     onChange({ ...caps, [k]: { supported: v } });
 

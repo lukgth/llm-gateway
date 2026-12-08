@@ -69,6 +69,13 @@ interface Usage {
   cacheWrite?: number;
 }
 
+export interface LoopResult {
+  status: number;
+  usage: Usage;
+  error: string | null;
+  response?: Record<string, unknown>;
+}
+
 // Run the loop. Returns settlement info so the caller (engine hook) can update
 // usage + write the request log exactly once, consistent with normal requests.
 export async function runWebToolLoop(
@@ -77,7 +84,7 @@ export async function runWebToolLoop(
   ctx: ForwardContext,
   present: WebToolsPresent,
   deps: LoopDeps,
-): Promise<{ status: number; usage: Usage; error: string | null }> {
+): Promise<LoopResult> {
   const { engine, logger, provider } = deps;
   const fmt = clientFmt(ctx.clientPath);
   const wantStream = ctx.isStream;
@@ -334,13 +341,14 @@ export async function runWebToolLoop(
   heartbeat?.stop();
 
   // Emit to the client in its wire format.
+  let response = clientMessage;
   try {
     if (fmt === "chat") {
       // Chat Completions has no server_tool_use concept; emit just the final
       // answer (the web trace isn't expressible in that schema).
-      const chat = messagesResponseToChat(finalMessage);
-      if (wantStream) emitChatSse(res, chat);
-      else sendJson(res, lastStatus, chat);
+      response = messagesResponseToChat(finalMessage);
+      if (wantStream) emitChatSse(res, response);
+      else sendJson(res, lastStatus, response);
     } else {
       if (wantStream) emitMessagesSse(res, clientMessage);
       else sendJson(res, lastStatus, clientMessage);
@@ -353,7 +361,12 @@ export async function runWebToolLoop(
     };
   }
 
-  return { status: lastStatus, usage: total, error: null };
+  return {
+    status: lastStatus,
+    usage: total,
+    error: null,
+    response: ctx.capture ? response : undefined,
+  };
 }
 
 // Short-circuit path: run the search directly (no model call) and return a
@@ -368,7 +381,7 @@ async function runShortCircuitSearch(
   wantStream: boolean,
   deps: LoopDeps,
   heartbeat: SseHeartbeat | null,
-): Promise<{ status: number; usage: Usage; error: string | null }> {
+): Promise<LoopResult> {
   const { logger, provider } = deps;
   logger.info("web_tool_short_circuit", {
     query: query.slice(0, 80),
@@ -423,11 +436,12 @@ async function runShortCircuitSearch(
   // interleaves the message body.
   heartbeat?.stop();
 
+  let response = message;
   try {
     if (fmt === "chat") {
-      const chat = messagesResponseToChat(message);
-      if (wantStream) emitChatSse(res, chat);
-      else sendJson(res, 200, chat);
+      response = messagesResponseToChat(message);
+      if (wantStream) emitChatSse(res, response);
+      else sendJson(res, 200, response);
     } else {
       if (wantStream) emitMessagesSse(res, message);
       else sendJson(res, 200, message);
@@ -445,7 +459,12 @@ async function runShortCircuitSearch(
   // the log note, without flipping the request to an error.
   if (outcome.error)
     logger.warn("web_tool_search_failed", { error: outcome.error });
-  return { status: 200, usage: {}, error: null };
+  return {
+    status: 200,
+    usage: {},
+    error: null,
+    response: ctx.capture ? response : undefined,
+  };
 }
 
 // Short random hex id suffix (Anthropic-style opaque ids).

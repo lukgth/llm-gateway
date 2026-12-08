@@ -82,6 +82,28 @@ test("hourlyUsageHistory excludes cached tokens from the realized total", () => 
   }
 });
 
+test("hourlyUsageHistory ignores failed requests", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const now = new Date();
+    now.setUTCMinutes(0, 0, 0);
+    const hourKey = now.toISOString().slice(0, 13);
+    // One success: 100 + 50 = 150 realized.
+    insertAt(db, now.toISOString(), { inputTokens: 100, outputTokens: 50 });
+    // One failure carrying a large estimate: contributes nothing.
+    insertAt(db, now.toISOString(), {
+      status: 502,
+      inputTokens: 50_000,
+      outputTokens: 0,
+    });
+    const bucket = hourlyUsageHistory(db, 2).find((h) => h.hour === hourKey);
+    assert.ok(bucket, `expected an hour bucket for ${hourKey}`);
+    assert.equal(bucket!.tokens, 150);
+  } finally {
+    closeDatabase(db);
+  }
+});
+
 test("hourlyUsageHistory floors realized input at 0 when cached exceeds input", () => {
   const db = openDatabase(":memory:");
   try {

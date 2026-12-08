@@ -16,7 +16,7 @@ import { createProvider } from "../repo/providers";
 import { createModel, getModel } from "../repo/models";
 import { createApiKey } from "../repo/api-keys";
 import { listRequestLogs, getRequestLogDetail } from "../repo/request-logs";
-import { getUsage } from "../repo/usage";
+import { addUsage, getUsage } from "../repo/usage";
 import { upsertPricing } from "../repo/pricing";
 import { getUnifiedUsage } from "../repo/provider-key-usage";
 import { credHash, listProviderKeys } from "../repo/provider-keys";
@@ -30,6 +30,8 @@ import type { ProviderCredentialService } from "../services/provider-credentials
 import { ProviderCredentialService as RealProviderCredentialService } from "../services/provider-credentials";
 import { ProviderAuthCrypto } from "../services/provider-auth/crypto";
 import { createProviderOAuth } from "../repo/provider-oauth";
+import { createTraceContext } from "../tracing/span";
+import type { SpanDraft, TraceSink } from "../tracing/types";
 import {
   CODEX_CLIENT_VERSION,
   CODEX_ORIGINATOR,
@@ -1104,6 +1106,149 @@ test("forward() resolves with 502 when the model has no usable provider chain", 
       );
     });
     assert.equal(state.statusCode, 502);
+  } finally {
+    closeDatabase(db);
+  }
+});
+
+test("a failed request releases its projected quota and logs no token figures", async () => {
+  const db = openDatabase(":memory:");
+  try {
+    // Nothing listens on port 9: the only attempt fails to connect, so the
+    // chain exhausts and the gateway answers 502 with no upstream usage.
+    createProvider(db, {
+      id: "dead",
+      name: "dead",
+      baseUrl: "http://127.0.0.1:9",
+      apiKeys: ["k"],
+      retryAttempts: 1,
+    });
+    const m = createModel(db, {
+      alias: "dead-model",
+      providers: [{ providerId: "dead", upstreamModel: "x" }],
+    });
+    const model = getModel(db, m.id)!;
+    const { id: apiKeyId } = createApiKey(db, {
+      name: "dead-key",
+      tokensPerDay: 100_000,
+    });
+    const apiKey = {
+      id: apiKeyId,
+      name: "dead-key",
+      keyPrefix: "k-",
+      userId: null,
+      userName: null,
+      tokensPerDay: 100_000,
+      enabled: true,
+      accessAllModels: true,
+      modelIds: [],
+      lastUsedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+
+    const engine = new ForwardingEngine(
+      db,
+      quietLogger(),
+      new ThinkingConverter(),
+      0,
+    );
+    const { res, state } = mockRes();
+    // Mirror the router: debit the projection (input estimate + reserved max
+    // output) first, then hand the same figure to the engine to release.
+    addUsage(db, apiKeyId, 5_000);
+    const ctx = ctxFor(model, {
+      model: "dead-model",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    ctx.apiKey = apiKey;
+    ctx.inputTokens = 4_000;
+    ctx.reservedTokens = 5_000;
+
+    await assert.doesNotReject(async () => {
+      await engine.forward(
+        { method: "POST", headers: {} } as never,
+        res as never,
+        ctx,
+      );
+    });
+
+    assert.equal(state.statusCode, 502);
+    // The projected debit must be gone, and the key must not be charged for a
+    // request no provider ever billed.
+    assert.equal(getUsage(db, apiKeyId).tokens, 0);
+    assert.equal(ctx.reservedTokens, 0);
+
+    const log = listRequestLogs(db)[0];
+    assert.equal(log?.status, 502);
+    assert.equal(log?.inputTokens, null);
+    assert.equal(log?.outputTokens, null);
+    assert.equal(log?.cachedTokens, null);
+    assert.equal(log?.costUsd, null);
+    assert.ok(log?.error);
+  } finally {
+    closeDatabase(db);
+  }
+});
+
+test("a 502 with no usable provider chain releases the projected quota", async () => {
+  const db = openDatabase(":memory:");
+  try {
+    createProvider(db, {
+      id: "off",
+      name: "off",
+      baseUrl: "http://127.0.0.1:9",
+      apiKeys: ["k"],
+      enabled: false,
+    });
+    const m = createModel(db, {
+      alias: "orphan",
+      providers: [{ providerId: "off", upstreamModel: "x" }],
+    });
+    const model = getModel(db, m.id)!;
+    const { id: apiKeyId } = createApiKey(db, {
+      name: "orphan-key",
+      tokensPerDay: 100_000,
+    });
+    const apiKey = {
+      id: apiKeyId,
+      name: "orphan-key",
+      keyPrefix: "k-",
+      userId: null,
+      userName: null,
+      tokensPerDay: 100_000,
+      enabled: true,
+      accessAllModels: true,
+      modelIds: [],
+      lastUsedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+
+    const engine = new ForwardingEngine(
+      db,
+      quietLogger(),
+      new ThinkingConverter(),
+      0,
+    );
+    const { res, state } = mockRes();
+    addUsage(db, apiKeyId, 3_000);
+    const ctx = ctxFor(model, {
+      model: "orphan",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    ctx.apiKey = apiKey;
+    ctx.inputTokens = 2_000;
+    ctx.reservedTokens = 3_000;
+
+    await assert.doesNotReject(async () => {
+      await engine.forward(
+        { method: "POST", headers: {} } as never,
+        res as never,
+        ctx,
+      );
+    });
+
+    assert.equal(state.statusCode, 502);
+    assert.equal(getUsage(db, apiKeyId).tokens, 0);
   } finally {
     closeDatabase(db);
   }
@@ -4204,3 +4349,165 @@ test("a Zen free-tier refusal is forwarded verbatim and never poisons the key", 
     await new Promise<void>((r) => server.close(() => r()));
   }
 });
+
+for (const mode of [
+  "success",
+  "connection failure",
+  "failover",
+  "sink failure",
+] as const) {
+  test(`forward emits a trace: ${mode}`, async (t) => {
+    const db = openDatabase(":memory:");
+    t.after(() => closeDatabase(db));
+    const upstream = http.createServer((req, res) => {
+      req.resume();
+      const limited = req.headers.authorization === "Bearer limited";
+      res.writeHead(limited ? 429 : 200, {
+        "content-type": "application/json",
+      });
+      res.end(
+        JSON.stringify(
+          limited
+            ? { error: { message: "limited" } }
+            : {
+                id: "chatcmpl-test",
+                choices: [
+                  { message: { role: "assistant", content: "output" } },
+                ],
+                usage: { prompt_tokens: 3, completion_tokens: 5 },
+              },
+        ),
+      );
+    });
+    await new Promise<void>((resolve) =>
+      upstream.listen(0, "127.0.0.1", resolve),
+    );
+    const url = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+    if (mode === "connection failure")
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    else
+      t.after(
+        () => new Promise<void>((resolve) => upstream.close(() => resolve())),
+      );
+    const ids = mode === "failover" ? ["limited", "alive"] : ["alive"];
+    for (const id of ids) {
+      createProvider(db, {
+        id,
+        name: id,
+        baseUrl: url,
+        apiKeys: [id],
+        catalogId: "openai",
+        authScheme: "bearer",
+        retryAttempts: 1,
+      });
+    }
+    const model = createModel(db, {
+      alias: "test-model",
+      providers: ids.map((providerId) => ({
+        providerId,
+        upstreamModel: "up-1",
+      })),
+    });
+    upsertPricing(db, {
+      alias: "test-model",
+      promptPer1m: 1,
+      completionPer1m: 2,
+      cachedPer1m: null,
+      cacheWritePer1m: null,
+    });
+    const spans: SpanDraft[] = [];
+    const sink: TraceSink = {
+      enqueue(batch) {
+        if (mode === "sink failure") throw new Error("sink failed");
+        spans.push(...batch);
+      },
+      status() {
+        throw new Error("unexpected status call");
+      },
+      async testTrace() {
+        throw new Error("unexpected test call");
+      },
+      async flush() {},
+      dispose() {},
+    };
+    const engine = new ForwardingEngine(
+      db,
+      quietLogger(),
+      new ThinkingConverter(),
+      0,
+    );
+    engine.setTraceSink(sink);
+    const ctx = ctxFor(getModel(db, model.id)!, {
+      model: model.alias,
+      messages: [{ role: "user", content: "input" }],
+    });
+    ctx.trace = createTraceContext(mode === "failover");
+    ctx.debug = mode === "success";
+    const { state, res } = mockRes();
+    await engine.forward(
+      { method: "POST", headers: {} } as never,
+      res as never,
+      ctx,
+    );
+    assert.equal(state.statusCode, mode === "connection failure" ? 502 : 200);
+    const [log] = listRequestLogs(db);
+    assert.equal(log.status, state.statusCode);
+    assert.equal(log.hasDebug, ctx.debug);
+    if (mode === "sink failure") return;
+    const generation = spans.at(-1)!;
+    assert.equal(generation.parentSpanId, undefined);
+    assert.equal(generation.spanId, ctx.trace.spanId);
+    assert.deepEqual(
+      spans.slice(0, -1).map((span) => span.parentSpanId),
+      ids.map(() => generation.spanId),
+    );
+    if (mode === "connection failure") {
+      assert.equal(generation.status.ok, false);
+      assert.equal(generation.status.message, "HTTP 502");
+      assert.equal(
+        spans[0].attributes["error.message"],
+        "Upstream attempt failed",
+      );
+      assert.doesNotMatch(JSON.stringify(spans), /ECONNREFUSED/);
+      assert.equal(
+        Object.keys(generation.attributes).some((key) =>
+          key.startsWith("gen_ai.usage."),
+        ),
+        false,
+      );
+    } else {
+      assert.equal(generation.status.ok, true);
+      assert.equal(generation.attributes["gen_ai.usage.input_tokens"], 3);
+      assert.equal(generation.attributes["gen_ai.usage.output_tokens"], 5);
+      assert.equal(generation.attributes["gateway.cost_usd"], 0.000013);
+      if (mode === "failover") {
+        assert.deepEqual(
+          spans.map((span) => span.status.ok),
+          [false, true, true],
+        );
+        assert.deepEqual(
+          spans.slice(0, 2).map((span) => span.attributes["gateway.attempt"]),
+          [1, 2],
+        );
+        assert.equal(spans[0].attributes["http.response.status_code"], 429);
+        assert.match(
+          String(generation.attributes["gateway.request_content"]),
+          /input/,
+        );
+        assert.match(
+          String(generation.attributes["gateway.response_content"]),
+          /output/,
+        );
+      } else {
+        assert.equal(
+          generation.attributes["gateway.request_content"],
+          undefined,
+        );
+        assert.equal(
+          generation.attributes["gateway.response_content"],
+          undefined,
+        );
+      }
+    }
+  });
+}

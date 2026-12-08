@@ -2,7 +2,11 @@ import { useEffect, useState } from "react";
 import { Check } from "lucide-react";
 import { toast } from "sonner";
 import { api, ApiError } from "@/lib/api";
-import type { Settings as SettingsT } from "@/lib/types";
+import type {
+  Settings as SettingsT,
+  TracingStatus,
+  TracingTestResult,
+} from "@/lib/types";
 import {
   PageSkeleton,
   Field,
@@ -39,6 +43,9 @@ export default function Settings() {
   const [exempt, setExempt] = useState("");
   const [saving, setSaving] = useState(false);
   const [active, setActive] = useState<SectionId>("models");
+  const [tracing, setTracing] = useState<TracingStatus | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<TracingTestResult | null>(null);
 
   const [pw, setPw] = useState("");
   const [pwSaving, setPwSaving] = useState(false);
@@ -125,6 +132,33 @@ export default function Settings() {
       .catch(toast.error);
   }, []);
 
+  const refreshTracing = () =>
+    api
+      .tracingStatus()
+      .then(setTracing)
+      .catch(() => setTracing(null));
+
+  useEffect(() => {
+    if (active === "webtools") void refreshTracing();
+  }, [active]);
+
+  const testTrace = async () => {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      setTestResult(await api.testTrace());
+    } catch (error) {
+      setTestResult({
+        ok: false,
+        status: null,
+        detail: (error as Error).message,
+      });
+    } finally {
+      void refreshTracing();
+      setTesting(false);
+    }
+  };
+
   if (!s) return <PageSkeleton tabs={SECTIONS.length} />;
 
   const set = <K extends keyof SettingsT>(k: K, v: SettingsT[K]) =>
@@ -145,6 +179,8 @@ export default function Settings() {
           .map((x) => x.trim())
           .filter(Boolean),
       });
+      setTestResult(null);
+      if (active === "webtools") void refreshTracing();
       toast.success("Settings saved");
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : (e as Error).message);
@@ -301,7 +337,7 @@ export default function Settings() {
         )}
 
         {active === "webtools" && (
-          <div className="max-w-3xl">
+          <div className="max-w-3xl space-y-6">
             <FormSection title="Web Tools">
               <SettingRow
                 label="Back web_search / web_fetch with a web provider"
@@ -367,6 +403,200 @@ export default function Settings() {
                   onChange={(e) => set("webProviderApiKey", e.target.value)}
                   placeholder="(optional)"
                 />
+              </SettingRow>
+            </FormSection>
+            <FormSection
+              title="OpenTelemetry"
+              desc="Send request traces, including upstream attempts, to Langfuse or an OTLP/HTTP collector. Logs and metrics are not exported."
+            >
+              <SettingRow label="Enable trace export">
+                <div className="sm:flex sm:justify-end">
+                  <Switch
+                    aria-label="Enable trace export"
+                    checked={s.otelEnabled}
+                    onCheckedChange={(v) => set("otelEnabled", v)}
+                  />
+                </div>
+              </SettingRow>
+              <SettingRow
+                label="Backend"
+                hint="Use the Langfuse preset or a generic OTLP/HTTP receiver."
+              >
+                <Select
+                  value={s.otelBackend}
+                  onValueChange={(v) =>
+                    set("otelBackend", v === "generic" ? "generic" : "langfuse")
+                  }
+                >
+                  <SelectTrigger aria-label="Trace backend">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="langfuse">Langfuse</SelectItem>
+                    <SelectItem value="generic">Generic OTLP/HTTP</SelectItem>
+                  </SelectContent>
+                </Select>
+              </SettingRow>
+              <SettingRow
+                label="Endpoint"
+                hint="Enter the backend URL or the full trace endpoint."
+              >
+                <Input
+                  aria-label="Trace endpoint"
+                  value={s.otelEndpoint}
+                  onChange={(e) => set("otelEndpoint", e.target.value)}
+                />
+              </SettingRow>
+              <SettingRow
+                label="Public key"
+                hint="For generic OTLP, enter the Basic auth username if required."
+              >
+                <Input
+                  aria-label="Trace public key"
+                  type="password"
+                  autoComplete="off"
+                  value={s.otelPublicKey}
+                  onChange={(e) => set("otelPublicKey", e.target.value)}
+                />
+              </SettingRow>
+              <SettingRow
+                label="Secret key"
+                hint="For generic OTLP, enter the Basic auth password if required."
+              >
+                <Input
+                  aria-label="Trace secret key"
+                  type="password"
+                  autoComplete="off"
+                  value={s.otelSecretKey}
+                  onChange={(e) => set("otelSecretKey", e.target.value)}
+                />
+              </SettingRow>
+              <SettingRow
+                label="Environment"
+                hint="Label the deployment, for example production or staging."
+              >
+                <Input
+                  aria-label="Trace environment"
+                  value={s.otelEnvironment}
+                  onChange={(e) => set("otelEnvironment", e.target.value)}
+                />
+              </SettingRow>
+              <SettingRow
+                label="Sample rate"
+                hint="The fraction of requests to trace. Set 1 for all or 0 for none."
+              >
+                <Input
+                  aria-label="Trace sample rate"
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.1}
+                  value={s.otelSampleRate}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v.trim() !== "") set("otelSampleRate", Number(v));
+                  }}
+                />
+              </SettingRow>
+              <SettingRow
+                label="Capture content"
+                hint="Send request and response content to the backend. Content can include sensitive data."
+              >
+                <div className="sm:flex sm:justify-end">
+                  <Switch
+                    aria-label="Capture trace content"
+                    checked={s.otelCaptureContent}
+                    onCheckedChange={(v) => set("otelCaptureContent", v)}
+                  />
+                </div>
+              </SettingRow>
+              <SettingRow
+                label="Service name"
+                hint="The name that identifies this gateway in exported traces."
+              >
+                <Input
+                  aria-label="Trace service name"
+                  value={s.otelServiceName}
+                  onChange={(e) => set("otelServiceName", e.target.value)}
+                />
+              </SettingRow>
+              <SettingRow
+                label="Timeout (ms)"
+                hint="How long to wait for each export. Enter 500 to 30,000 milliseconds."
+              >
+                <Input
+                  aria-label="Trace timeout"
+                  type="number"
+                  min={500}
+                  max={30000}
+                  value={s.otelTimeoutMs}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v.trim() !== "") set("otelTimeoutMs", Number(v));
+                  }}
+                />
+              </SettingRow>
+              <SettingRow
+                label="Export status"
+                hint="Status reflects the saved settings."
+              >
+                <div className="break-words text-sm text-muted-foreground">
+                  {tracing ? (
+                    <>
+                      <p>
+                        {fmtNum(tracing.queuedSpans)} queued ·{" "}
+                        {fmtNum(tracing.sentSpans)} sent ·{" "}
+                        {fmtNum(tracing.droppedSpans)} dropped ·{" "}
+                        {fmtNum(tracing.failedFlushes)} failed flushes
+                      </p>
+                      {tracing.endpoint && <p>{tracing.endpoint}</p>}
+                      {tracing.lastSuccessAt && (
+                        <p>
+                          Last success:{" "}
+                          {new Date(tracing.lastSuccessAt).toLocaleString()}
+                        </p>
+                      )}
+                      {tracing.lastError && (
+                        <p>
+                          Last error:{" "}
+                          {tracing.lastError.status !== null &&
+                            `HTTP ${tracing.lastError.status} `}
+                          {tracing.lastError.message}
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <p>Export status unavailable.</p>
+                  )}
+                </div>
+              </SettingRow>
+              <SettingRow
+                label="Test export"
+                hint="Save settings before testing a new endpoint."
+              >
+                <div className="space-y-2 sm:text-right">
+                  <Button
+                    variant="outline"
+                    disabled={
+                      testing || saving || !s.otelEnabled || !tracing?.enabled
+                    }
+                    onClick={testTrace}
+                  >
+                    {testing ? "Sending…" : "Send test trace"}
+                  </Button>
+                  <div
+                    className="break-words text-sm text-muted-foreground"
+                    aria-live="polite"
+                  >
+                    {testResult
+                      ? testResult.ok
+                        ? `Success (HTTP ${testResult.status})`
+                        : `Failed: ${testResult.detail || `HTTP ${testResult.status}`}`
+                      : !s.otelEnabled || !tracing?.enabled
+                        ? "Tracing is disabled."
+                        : null}
+                  </div>
+                </div>
               </SettingRow>
             </FormSection>
           </div>

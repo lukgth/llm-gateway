@@ -8,6 +8,7 @@ import type {
   Provider,
 } from "../../types";
 import type { ProviderAdapter } from "../../providers";
+import type { TraceContext } from "../../tracing/types";
 import type {
   RequestTransform,
   ResponseTransform,
@@ -77,6 +78,10 @@ export interface ForwardContext {
   /** When true, capture distilled request/response payloads for the debug view.
    *  Read once per request from settings.debugLogging. */
   debug: boolean;
+  /** Present only for sampled requests. */
+  trace?: TraceContext;
+  /** Distill payloads for traces or debug logs; only debug permits DB storage. */
+  capture?: boolean;
   /** Short correlation id for this request, set only when debug logging is on.
    *  When present it enables the per-transformation trace and ties the trace,
    *  attempts, and the final summary line together. */

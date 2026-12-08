@@ -24,10 +24,23 @@ import {
   getAnyApiKeyByHash,
   touchLastUsed,
 } from "../repo/api-keys";
-import { addUsage, getUsage, nextUtcMidnight } from "../repo/usage";
+import {
+  addUsage,
+  getUsage,
+  nextUtcMidnight,
+  subtractUsage,
+} from "../repo/usage";
 import { getSetting } from "../repo/settings";
 import type { KeyPick } from "./key-health";
 import type { ProviderCredentialService } from "../services/provider-credentials";
+import { tracingConfigFromSettings } from "../tracing/otlp";
+import { OtlpHttpSink } from "../tracing/sink";
+import {
+  createTraceContext,
+  isSampled,
+  buildTraceSpans,
+} from "../tracing/span";
+import type { TraceSink, TraceStatus, TraceTestResult } from "../tracing/types";
 
 export interface GatewayRequest extends Request {
   __apiKey?: ApiKey | null;
@@ -45,6 +58,8 @@ export interface GatewayRequest extends Request {
 export class GatewayRouter {
   readonly registry: ModelRegistry;
   private readonly engine: ForwardingEngine;
+  private tracing: TraceSink | null = null;
+  private tracingFingerprint = "";
 
   constructor(
     private readonly db: DB,
@@ -63,6 +78,7 @@ export class GatewayRouter {
     this.engine.setProviderHeaderEnabled(
       this.registry.getSettings().providerHeaderEnabled,
     );
+    this.configureTracing();
   }
 
   reload(): void {
@@ -70,6 +86,45 @@ export class GatewayRouter {
     this.engine.setProviderHeaderEnabled(
       this.registry.getSettings().providerHeaderEnabled,
     );
+    this.configureTracing();
+  }
+
+  private configureTracing(): void {
+    const cfg = tracingConfigFromSettings(this.registry.getSettings());
+    const fingerprint = JSON.stringify(cfg);
+    if (fingerprint === this.tracingFingerprint) return;
+    this.tracingFingerprint = fingerprint;
+    this.tracing?.dispose();
+    this.tracing = cfg.enabled ? new OtlpHttpSink(cfg, this.logger) : null;
+    this.engine.setTraceSink(this.tracing);
+  }
+
+  get tracingStatus(): TraceStatus {
+    return (
+      this.tracing?.status() ?? {
+        enabled: false,
+        queuedSpans: 0,
+        sentSpans: 0,
+        failedFlushes: 0,
+        droppedSpans: 0,
+        lastSuccessAt: null,
+        lastError: null,
+      }
+    );
+  }
+
+  async sendTestTrace(): Promise<TraceTestResult> {
+    return (
+      this.tracing?.testTrace() ?? {
+        ok: false,
+        status: null,
+        detail: "tracing is disabled",
+      }
+    );
+  }
+
+  async flushTracing(): Promise<void> {
+    await this.tracing?.flush(1500);
   }
 
   clearAllRateLimits(): {
@@ -315,6 +370,10 @@ export class GatewayRouter {
           ? (req.body as Record<string, unknown>)
           : {};
       const settings = this.registry.getSettings();
+      const trace =
+        settings.otelEnabled && isSampled(settings.otelSampleRate)
+          ? createTraceContext(settings.otelCaptureContent === true)
+          : undefined;
       const ctx: ForwardContext = {
         clientPath: req.originalUrl || req.url,
         requestBody: body,
@@ -326,6 +385,9 @@ export class GatewayRouter {
         isStream: body.stream === true,
         client: detectClient(req),
         debug: settings.debugLogging === true,
+        trace,
+        capture:
+          settings.debugLogging === true || trace?.captureContent === true,
         webTools: {
           enabled: settings.webToolsEnabled === true,
           provider: settings.webToolsProvider || "firecrawl",
@@ -333,9 +395,55 @@ export class GatewayRouter {
           apiKey: settings.webProviderApiKey || "",
         },
       };
+      // Safety net for the projected quota debit: settleUsage releases it on
+      // every path the engine controls, but an exception escaping forward()
+      // (or an early return it doesn't own) would otherwise leave the estimate
+      // debited on the key until UTC midnight. settleUsage zeroes the field, so
+      // after a normal settle this listener is a no-op.
+      res.on("close", () => {
+        if (ctx.reservedTokens > 0 && ctx.apiKey) {
+          try {
+            subtractUsage(this.db, ctx.apiKey.id, ctx.reservedTokens);
+          } catch (err) {
+            this.logger.warn("release_reservation_failed", {
+              err: (err as Error).message,
+            });
+          }
+        }
+        ctx.reservedTokens = 0;
+      });
       // Don't let an async rejection escape Express's sync handler.
       this.engine.forward(req, res, ctx).catch((err) => {
         this.logger.error("engine_unhandled", { err: (err as Error).message });
+        // Safety net for sampled traces: the engine emits trace spans when it
+        // writes the request log, which a crash skips. Emit what was collected
+        // so far; emitted guards against a second emit after a partial settle.
+        if (trace && !trace.emitted && this.tracing) {
+          trace.emitted = true;
+          try {
+            this.tracing.enqueue(
+              buildTraceSpans(ctx, {
+                providerId: null,
+                providerName: null,
+                upstreamModel: null,
+                status: 500,
+                inputTokens: null,
+                outputTokens: null,
+                cachedTokens: null,
+                cacheWriteTokens: null,
+                costUsd: null,
+                error: (err as Error).message,
+                latencyMs: Date.now() - trace.startedAtMs,
+                requestContent: null,
+                responseContent: null,
+              }),
+            );
+          } catch (emitErr) {
+            this.logger.warn("trace_emit_failed", {
+              err: (emitErr as Error).message,
+            });
+          }
+        }
         if (!res.headersSent) {
           res.status(500).json({
             error: { type: "internal_error", message: "Gateway error" },

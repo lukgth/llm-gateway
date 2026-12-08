@@ -12,6 +12,7 @@ import { listModels } from "../../repo/models";
 import { listApiKeys } from "../../repo/api-keys";
 import { getSettings, saveSettings } from "../../repo/settings";
 import { listWebProviders } from "../../web-tools/backends";
+import { resolveTarget, tracingConfigFromSettings } from "../../tracing/otlp";
 import type { Settings } from "../../types";
 import type { RouteCtx } from "./types";
 import { bad } from "./respond";
@@ -62,6 +63,16 @@ export function registerSettingsRoutes(ctx: RouteCtx, auth: AdminAuth): void {
       webToolsProvider: s.webToolsProvider,
       webProviderBaseUrl: s.webProviderBaseUrl,
       webProviderApiKey: s.webProviderApiKey,
+      otelEnabled: s.otelEnabled,
+      otelBackend: s.otelBackend,
+      otelEndpoint: s.otelEndpoint,
+      otelPublicKey: s.otelPublicKey,
+      otelSecretKey: s.otelSecretKey,
+      otelEnvironment: s.otelEnvironment,
+      otelSampleRate: s.otelSampleRate,
+      otelCaptureContent: s.otelCaptureContent,
+      otelServiceName: s.otelServiceName,
+      otelTimeoutMs: s.otelTimeoutMs,
       disabledApiKeyMessage: s.disabledApiKeyMessage,
       bootstrap: {
         port: bootstrap.port,
@@ -120,10 +131,105 @@ export function registerSettingsRoutes(ctx: RouteCtx, auth: AdminAuth): void {
         });
       patch.disabledApiKeyMessage = body.disabledApiKeyMessage.trim();
     }
+    for (const key of ["otelEnabled", "otelCaptureContent"] as const) {
+      if (typeof body[key] === "boolean") patch[key] = body[key];
+    }
+    for (const key of ["otelPublicKey", "otelSecretKey"] as const) {
+      if (typeof body[key] === "string") patch[key] = body[key];
+    }
+    for (const key of ["otelEnvironment", "otelServiceName"] as const) {
+      if (typeof body[key] === "string") patch[key] = body[key].trim();
+    }
+    if (body.otelBackend !== undefined) {
+      if (body.otelBackend !== "langfuse" && body.otelBackend !== "generic") {
+        return res
+          .status(400)
+          .json({
+            error: { message: "otelBackend must be langfuse or generic" },
+          });
+      }
+      patch.otelBackend = body.otelBackend;
+    }
+    for (const [key, min, max] of [
+      ["otelSampleRate", 0, 1],
+      ["otelTimeoutMs", 500, 30000],
+    ] as const) {
+      const value = body[key];
+      if (value === undefined) continue;
+      if (!Number.isFinite(value) || value < min || value > max) {
+        return res
+          .status(400)
+          .json({
+            error: { message: `${key} must be between ${min} and ${max}` },
+          });
+      }
+      patch[key] = value;
+    }
+    if (typeof body.otelEndpoint === "string") {
+      const endpoint = body.otelEndpoint.trim();
+      if (endpoint) {
+        try {
+          const { protocol } = new URL(endpoint);
+          if (protocol !== "http:" && protocol !== "https:") throw new Error();
+        } catch {
+          return res
+            .status(400)
+            .json({
+              error: { message: "otelEndpoint must be an http(s) URL" },
+            });
+        }
+      }
+      // Otherwise the periodic flush would retry "OTLP endpoint is empty"
+      // forever: resolveTarget throws, the error classifies as retryable, and
+      // the batch requeues with backoff until the queue sheds.
+      const effective =
+        body.otelEnabled !== undefined
+          ? body.otelEnabled === true
+          : getSettings(db).otelEnabled === true;
+      if (effective && !endpoint) {
+        return res
+          .status(400)
+          .json({
+            error: {
+              message: "otelEndpoint is required when trace export is enabled",
+            },
+          });
+      }
+      patch.otelEndpoint = endpoint;
+    }
+    if (
+      body.otelEnabled === true &&
+      (patch.otelEndpoint ?? getSettings(db).otelEndpoint ?? "").trim() === ""
+    ) {
+      return res
+        .status(400)
+        .json({
+          error: {
+            message: "otelEndpoint is required when trace export is enabled",
+          },
+        });
+    }
     saveSettings(db, patch);
     router.reload();
     broadcast(["settings", "overview"], "settings:update");
     res.json(publicSettings());
+  });
+
+  r.get("/settings/tracing", requireAdmin, (_req, res) => {
+    const cfg = tracingConfigFromSettings(getSettings(db));
+    let endpoint: string | null = null;
+    if (cfg.endpoint.trim()) {
+      try {
+        endpoint = resolveTarget(cfg).url;
+      } catch {
+        /* Invalid stored endpoint. */
+      }
+    }
+    res.json({ ...router.tracingStatus, endpoint });
+  });
+
+  r.post("/settings/tracing/test", requireAdmin, async (_req, res) => {
+    res.json(await router.sendTestTrace());
   });
 
   r.post("/settings/password", requireAdmin, (req, res) => {

@@ -149,8 +149,11 @@ function main(): void {
     logger.info("shutdown", { signal: sig });
     keySyncService.stop();
     wsHub?.shutdown();
-    server.close(() => exit(0));
     setTimeout(() => exit(0), 5000).unref();
+    server.close(() => {
+      void router.flushTracing().finally(() => exit(0));
+    });
+    server.closeIdleConnections?.();
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));

@@ -209,6 +209,59 @@ test("dashboardStats excludes cached tokens from realized totals (top-level, byM
   }
 });
 
+test("dashboardStats counts failed rows as requests but not as tokens or spend", () => {
+  const db = openDatabase(":memory:");
+  try {
+    // Success: 100 input + 50 output, $0.50.
+    insertRequestLog(db, {
+      ...base,
+      model: "claude-opus",
+      providerId: "anthropic-prod",
+      providerName: "Anthropic",
+      inputTokens: 100,
+      outputTokens: 50,
+      costUsd: 0.5,
+      upstreamKeyHash: null,
+      upstreamKeyMask: null,
+    });
+    // Failure: historical rows still carry the pre-flight estimate in these
+    // columns, and none of it may reach a total - but the request still counts.
+    insertRequestLog(db, {
+      ...base,
+      model: "claude-opus",
+      providerId: "anthropic-prod",
+      providerName: "Anthropic",
+      status: 502,
+      inputTokens: 99_999,
+      outputTokens: 0,
+      costUsd: 9.99,
+      error: "upstream unreachable",
+      upstreamKeyHash: null,
+      upstreamKeyMask: null,
+    });
+
+    const s = dashboardStats(db);
+    assert.equal(s.requestsToday, 2);
+    assert.equal(s.tokensToday, 150);
+    assert.equal(s.inputTokensToday, 100);
+    assert.equal(s.costUsdToday, 0.5);
+    const model = s.byModel.find((m) => m.model === "claude-opus");
+    assert.ok(model, "expected claude-opus in byModel");
+    assert.equal(model!.requests, 2);
+    assert.equal(model!.tokens, 150);
+    assert.equal(model!.costUsd, 0.5);
+    const provider = s.byProvider.find(
+      (p) => p.providerId === "anthropic-prod",
+    );
+    assert.ok(provider, "expected anthropic-prod in byProvider");
+    assert.equal(provider!.requests, 2);
+    assert.equal(provider!.tokens, 150);
+    assert.equal(provider!.costUsd, 0.5);
+  } finally {
+    closeDatabase(db);
+  }
+});
+
 test("dashboardStats never goes negative when cached exceeds input (defensive floor)", () => {
   const db = openDatabase(":memory:");
   try {

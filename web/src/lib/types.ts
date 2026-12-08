@@ -747,6 +747,16 @@ export interface Settings {
   webToolsProvider: string;
   webProviderBaseUrl: string;
   webProviderApiKey: string;
+  otelEnabled: boolean;
+  otelBackend: "langfuse" | "generic";
+  otelEndpoint: string;
+  otelPublicKey: string;
+  otelSecretKey: string;
+  otelEnvironment: string;
+  otelSampleRate: number;
+  otelCaptureContent: boolean;
+  otelServiceName: string;
+  otelTimeoutMs: number;
   disabledApiKeyMessage: string;
   /** Read-only process-start configuration; edit config.json and restart. */
   bootstrap?: {
@@ -761,6 +771,23 @@ export interface Settings {
   };
   /** Read-only: registered web-provider ids (for the picker). */
   webProviders?: string[];
+}
+
+export interface TracingStatus {
+  enabled: boolean;
+  queuedSpans: number;
+  sentSpans: number;
+  failedFlushes: number;
+  droppedSpans: number;
+  lastSuccessAt: string | null;
+  lastError: { at: string; status: number | null; message: string } | null;
+  endpoint: string | null;
+}
+
+export interface TracingTestResult {
+  ok: boolean;
+  status: number | null;
+  detail: string;
 }
 
 export interface ProviderInput {

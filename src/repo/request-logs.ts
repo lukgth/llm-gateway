@@ -392,17 +392,23 @@ export function dashboardStats(db: DB): DashboardStats {
   // the reported/quota-debited total past what was actually processed.
   const realizedTokensSql =
     "MAX(0, COALESCE(input_tokens,0) - COALESCE(cached_tokens,0) - COALESCE(cache_write_tokens,0)) + COALESCE(output_tokens,0)";
+  // Only successful requests contribute tokens or spend: a failed row carries
+  // no provider usage, and rows logged before recordLog gated its fields may
+  // still hold the pre-flight estimate. Failed requests still count toward
+  // `requests`, the error bands and the per-model/provider request counts.
+  const success = "status >= 200 AND status < 300";
+  const successRl = "rl.status >= 200 AND rl.status < 300";
   const agg = db
     .prepare(
       `SELECT
          COUNT(*) AS requests,
          COALESCE(SUM(CASE WHEN (status IS NULL OR status >= 400) AND NOT ${throttle} THEN 1 ELSE 0 END), 0) AS errors,
          COALESCE(SUM(CASE WHEN ${throttle} THEN 1 ELSE 0 END), 0) AS throttled,
-        COALESCE(SUM(${realizedTokensSql}), 0) AS tokens,
-        COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS inputTokens,
-        COALESCE(SUM(COALESCE(cached_tokens, 0)), 0) AS cachedTokens,
-        COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0) AS cacheWriteTokens,
-        COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS cost,
+        COALESCE(SUM(CASE WHEN ${success} THEN ${realizedTokensSql} ELSE 0 END), 0) AS tokens,
+        COALESCE(SUM(CASE WHEN ${success} THEN COALESCE(input_tokens, 0) ELSE 0 END), 0) AS inputTokens,
+        COALESCE(SUM(CASE WHEN ${success} THEN COALESCE(cached_tokens, 0) ELSE 0 END), 0) AS cachedTokens,
+        COALESCE(SUM(CASE WHEN ${success} THEN COALESCE(cache_write_tokens, 0) ELSE 0 END), 0) AS cacheWriteTokens,
+        COALESCE(SUM(CASE WHEN ${success} THEN COALESCE(cost_usd, 0) ELSE 0 END), 0) AS cost,
          COALESCE(SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END), 0) AS success,
          COALESCE(SUM(CASE WHEN status >= 400 AND status < 500 THEN 1 ELSE 0 END), 0) AS clientErr,
          COALESCE(SUM(CASE WHEN status >= 500 AND NOT ${throttle} THEN 1 ELSE 0 END), 0) AS serverErr
@@ -425,10 +431,10 @@ export function dashboardStats(db: DB): DashboardStats {
   const byModel = db
     .prepare(
       `SELECT model, COUNT(*) AS requests,
-         COALESCE(SUM(${realizedTokensSql}),0) AS tokens,
-         COALESCE(SUM(COALESCE(cached_tokens,0)),0) AS cached,
-         COALESCE(SUM(COALESCE(cache_write_tokens,0)),0) AS cacheWrite,
-         COALESCE(SUM(COALESCE(cost_usd,0)),0) AS costUsd
+         COALESCE(SUM(CASE WHEN ${success} THEN ${realizedTokensSql} ELSE 0 END),0) AS tokens,
+         COALESCE(SUM(CASE WHEN ${success} THEN COALESCE(cached_tokens,0) ELSE 0 END),0) AS cached,
+         COALESCE(SUM(CASE WHEN ${success} THEN COALESCE(cache_write_tokens,0) ELSE 0 END),0) AS cacheWrite,
+         COALESCE(SUM(CASE WHEN ${success} THEN COALESCE(cost_usd,0) ELSE 0 END),0) AS costUsd
        FROM request_logs WHERE date(ts) = @today AND model IS NOT NULL
        GROUP BY model ORDER BY requests DESC LIMIT 10`,
     )
@@ -450,10 +456,10 @@ export function dashboardStats(db: DB): DashboardStats {
          COALESCE(p.name, rl.provider_name) AS provider,
          p.catalog_id AS catalogId,
          COUNT(*) AS requests,
-        COALESCE(SUM(MAX(0, COALESCE(rl.input_tokens,0) - COALESCE(rl.cached_tokens,0) - COALESCE(rl.cache_write_tokens,0)) + COALESCE(rl.output_tokens,0)),0) AS tokens,
-        COALESCE(SUM(COALESCE(rl.cached_tokens, 0)), 0) AS cached,
-        COALESCE(SUM(COALESCE(rl.cache_write_tokens, 0)), 0) AS cacheWrite,
-        COALESCE(SUM(COALESCE(rl.cost_usd,0)),0) AS costUsd
+        COALESCE(SUM(CASE WHEN ${successRl} THEN MAX(0, COALESCE(rl.input_tokens,0) - COALESCE(rl.cached_tokens,0) - COALESCE(rl.cache_write_tokens,0)) + COALESCE(rl.output_tokens,0) ELSE 0 END),0) AS tokens,
+        COALESCE(SUM(CASE WHEN ${successRl} THEN COALESCE(rl.cached_tokens, 0) ELSE 0 END), 0) AS cached,
+        COALESCE(SUM(CASE WHEN ${successRl} THEN COALESCE(rl.cache_write_tokens, 0) ELSE 0 END), 0) AS cacheWrite,
+        COALESCE(SUM(CASE WHEN ${successRl} THEN COALESCE(rl.cost_usd,0) ELSE 0 END),0) AS costUsd
        FROM request_logs rl
        LEFT JOIN providers p ON p.id = rl.provider_id
        WHERE date(rl.ts) = @today AND rl.provider_id IS NOT NULL

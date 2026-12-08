@@ -24,6 +24,16 @@ export interface Settings {
   webProviderBaseUrl: string;
   /** Optional provider API key (blank = keyless where supported). */
   webProviderApiKey: string;
+  otelEnabled: boolean;
+  otelBackend: "langfuse" | "generic";
+  otelEndpoint: string;
+  otelPublicKey: string;
+  otelSecretKey: string;
+  otelEnvironment: string;
+  otelSampleRate: number;
+  otelCaptureContent: boolean;
+  otelServiceName: string;
+  otelTimeoutMs: number;
   /** Message returned in Anthropic-compatible auth errors when a known gateway
    *  API key exists but is disabled/revoked. */
   disabledApiKeyMessage: string;
@@ -45,6 +55,16 @@ export const DEFAULT_SETTINGS: Settings = {
   webToolsProvider: "firecrawl",
   webProviderBaseUrl: "",
   webProviderApiKey: "",
+  otelEnabled: false,
+  otelBackend: "langfuse",
+  otelEndpoint: "https://cloud.langfuse.com",
+  otelPublicKey: "",
+  otelSecretKey: "",
+  otelEnvironment: "production",
+  otelSampleRate: 1,
+  otelCaptureContent: false,
+  otelServiceName: "llm-gateway",
+  otelTimeoutMs: 5000,
   disabledApiKeyMessage:
     "Your API key was revoked. Please contact your gateway's administrator for help.",
   adminPasswordHash: null,

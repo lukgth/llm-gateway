@@ -127,6 +127,8 @@ export function totalUsageHistory(
 // dashboard's real-time chart. Sourced from request_logs (the per-request
 // record carries a timestamp; the daily `usage` counter does not), summing
 // actual input+output tokens. Zero-filled so every hour bucket is present.
+// Only 2xx rows count: failed requests carry no provider usage, and historical
+// rows may still hold the pre-flight estimate.
 export function hourlyUsageHistory(
   db: DB,
   hours = 24,
@@ -141,7 +143,7 @@ export function hourlyUsageHistory(
       `SELECT substr(ts, 1, 13) AS hour,
               COALESCE(SUM(${REALIZED_TOKENS_SQL}),0) AS tokens
        FROM request_logs
-       WHERE ts >= @since
+       WHERE ts >= @since AND status >= 200 AND status < 300
        GROUP BY substr(ts, 1, 13)`,
     )
     .all({ since: since.toISOString() }) as Array<{
