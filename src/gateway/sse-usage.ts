@@ -29,13 +29,97 @@ export type StreamUsage = NormalizedUsage;
 const CAPTURE_TEXT_CAP = 4_000;
 const CAPTURE_ARG_CAP = 4_000;
 
+// Split SSE `data:` payloads out of a byte stream. Buffers RAW bytes and frames
+// on `\n` before decoding: a chunk boundary can land mid multi-byte UTF-8
+// sequence, and decoding that partial sequence per chunk would corrupt the
+// payload (U+FFFD). `\n` (0x0A) never occurs inside a multi-byte sequence, so
+// byte-level line framing is safe. Returns the unconsumed tail.
+export function scanSseData(
+  tail: Buffer,
+  chunk: Buffer,
+  onPayload: (payload: string) => void,
+): Buffer {
+  const buffered = Buffer.concat([tail, chunk]);
+  let rest: Buffer = buffered;
+  while (true) {
+    const idx = rest.indexOf("\n");
+    if (idx === -1) break;
+    const line = rest.slice(0, idx).toString("utf8");
+    rest = rest.slice(idx + 1);
+    const trimmed = line.trimStart();
+    if (!trimmed.startsWith("data:")) continue;
+    const payload = trimmed.slice(5).trim();
+    if (payload) onPayload(payload);
+  }
+  return rest;
+}
+
+// True once the upstream has said its answer is finished, in any of the wire
+// formats the gateway serves: an OpenAI `finish_reason`, an Anthropic
+// `message_delta.stop_reason`/`message_stop`, or a terminal OpenAI Responses
+// event. Deliberately independent of the debug-capture machinery - the stream
+// settlement uses it to tell "the client hung up with a complete answer in
+// hand" apart from "the client hung up mid-answer".
+export function isTerminalEvent(obj: Record<string, unknown>): boolean {
+  if (obj.type === "message_stop") return true;
+  if (obj.type === "response.completed" || obj.type === "response.incomplete")
+    return true;
+  if (obj.type === "message_delta") {
+    const d = (obj.delta ?? {}) as Record<string, unknown>;
+    if (d.stop_reason != null) return true;
+  }
+  if (Array.isArray(obj.choices)) {
+    for (const ch of obj.choices as Array<Record<string, unknown>>) {
+      if (ch?.finish_reason != null) return true;
+    }
+  }
+  return false;
+}
+
+// Minimal pass-through terminal detector for streams the gateway forwards
+// without converting (where no usage observer runs).
+export class SseTerminalDetector extends Transform {
+  private rawTail: Buffer = Buffer.alloc(0);
+  private terminal = false;
+
+  constructor() {
+    super({ highWaterMark: 0 });
+  }
+
+  sawTerminal(): boolean {
+    return this.terminal;
+  }
+
+  _transform(chunk: Buffer, _enc: BufferEncoding, cb: TransformCallback): void {
+    try {
+      this.rawTail = scanSseData(this.rawTail, chunk, (payload) => {
+        if (this.terminal) return;
+        if (payload === "[DONE]") {
+          this.terminal = true;
+          return;
+        }
+        const parsed = JSON.parse(payload) as Record<string, unknown>;
+        if (parsed && isTerminalEvent(parsed)) this.terminal = true;
+      });
+    } catch {
+      /* detection must never disrupt the stream */
+    }
+    cb(null, chunk); // forward verbatim
+  }
+
+  _flush(cb: TransformCallback): void {
+    cb();
+  }
+}
+
 export class SseUsageObserver extends Transform {
-  private rawTail = Buffer.alloc(0);
+  private rawTail: Buffer = Buffer.alloc(0);
   private seenInput: number | null = null;
   private seenOutput: number | null = null;
   private seenCached: number | null = null;
   private seenCacheWrite: number | null = null;
   private fallbackChars = 0;
+  private terminal = false;
 
   // --- optional debug capture (off unless enabled) ---
   private readonly capture: boolean;
@@ -86,6 +170,11 @@ export class SseUsageObserver extends Transform {
     };
   }
 
+  // True once a terminal event was observed on the wire (capture-independent).
+  sawTerminal(): boolean {
+    return this.terminal;
+  }
+
   _transform(chunk: Buffer, _enc: BufferEncoding, cb: TransformCallback): void {
     try {
       this.scan(chunk);
@@ -105,32 +194,21 @@ export class SseUsageObserver extends Transform {
   }
 
   private scan(chunk: Buffer): void {
-    // Buffer RAW bytes and split on `\n` before decoding: a chunk boundary can
-    // land mid multi-byte UTF-8 sequence, and decoding that partial sequence
-    // per chunk would corrupt the observed payload (U+FFFD). `\n` (0x0A) never
-    // occurs inside a multi-byte sequence, so byte-level line framing is safe.
-    this.rawTail = Buffer.concat([this.rawTail, chunk]);
-    const lines: Buffer[] = [];
-    while (true) {
-      const idx = this.rawTail.indexOf("\n");
-      if (idx === -1) break;
-      lines.push(this.rawTail.slice(0, idx));
-      this.rawTail = this.rawTail.slice(idx + 1);
-    }
-    for (const lineBuf of lines) {
-      const line = lineBuf.toString("utf8");
-      const trimmed = line.trimStart();
-      if (!trimmed.startsWith("data:")) continue;
-      const payload = trimmed.slice(5).trim();
-      if (!payload || payload === "[DONE]") continue;
+    this.rawTail = scanSseData(this.rawTail, chunk, (payload) => {
+      if (payload === "[DONE]") {
+        this.terminal = true;
+        return;
+      }
       let obj: unknown;
       try {
         obj = JSON.parse(payload);
       } catch {
-        continue;
+        return;
       }
+      if (!obj || typeof obj !== "object") return;
+      if (isTerminalEvent(obj as Record<string, unknown>)) this.terminal = true;
       this.absorb(obj as Record<string, unknown>);
-    }
+    });
   }
 
   private absorb(obj: Record<string, unknown>): void {

@@ -7,7 +7,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SseUsageObserver } from "./sse-usage";
+import { once } from "node:events";
+import { SseTerminalDetector, SseUsageObserver } from "./sse-usage";
 import { readResponseUsage } from "../formats/tokens";
 
 // Feed a Transform a sequence of raw SSE text chunks and collect everything
@@ -632,4 +633,85 @@ test("Responses capture caps oversized deltas and does not append terminal snaps
     text: "x".repeat(4_000),
     toolCalls: [{ name: "large", arguments: prefix + "b" }],
   });
+});
+
+// --- terminal-event detection -------------------------------------------------
+//
+// The engine uses this to tell "the client hung up with a complete answer in
+// hand" (not an upstream failure) apart from "the client hung up mid-answer"
+// (a real one), so it must recognize the terminal event of every wire format -
+// including with debug capture off, where the capture machinery never runs.
+
+test("sawTerminal: recognizes each wire format's terminal event, capture off", () => {
+  const cases: Array<[string, unknown]> = [
+    [
+      "OpenAI Chat finish_reason",
+      { choices: [{ delta: {}, finish_reason: "stop" }] },
+    ],
+    [
+      "OpenAI Chat tool_calls",
+      { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+    ],
+    [
+      "Anthropic message_delta.stop_reason",
+      { type: "message_delta", delta: { stop_reason: "end_turn" } },
+    ],
+    ["Anthropic message_stop", { type: "message_stop" }],
+    [
+      "Responses response.completed",
+      { type: "response.completed", response: {} },
+    ],
+    [
+      "Responses response.incomplete",
+      { type: "response.incomplete", response: {} },
+    ],
+  ];
+  for (const [name, event] of cases) {
+    const o = new SseUsageObserver();
+    feed(o, [sseLine(event)]);
+    assert.equal(o.sawTerminal(), true, `expected terminal for ${name}`);
+  }
+  const done = new SseUsageObserver();
+  feed(done, ["data: [DONE]\n\n"]);
+  assert.equal(done.sawTerminal(), true, "expected terminal for [DONE]");
+});
+
+test("sawTerminal: a stream still mid-answer is not terminal", () => {
+  const o = new SseUsageObserver();
+  feed(o, [
+    sseLine({ choices: [{ delta: { content: "hi" } }] }),
+    // stop_reason is explicitly null until the answer ends
+    sseLine({ type: "message_delta", delta: { stop_reason: null } }),
+    sseLine({ type: "response.output_text.delta", delta: "more" }),
+    "data: {not valid json\n\n",
+  ]);
+  assert.equal(o.sawTerminal(), false);
+});
+
+test("SseTerminalDetector: pass-through terminal detection, no rewriting", () => {
+  const d = new SseTerminalDetector();
+  assert.equal(d.sawTerminal(), false);
+  const chunks = [
+    sseLine({ choices: [{ delta: { content: "hi" } }] }),
+    sseLine({ choices: [{ delta: {}, finish_reason: "stop" }] }),
+    "data: [DONE]\n\n",
+  ];
+  const out: Buffer[] = [];
+  d.on("data", (c: Buffer) => out.push(c));
+  for (const c of chunks) d.write(Buffer.from(c, "utf8"));
+  d.end();
+  assert.equal(Buffer.concat(out).toString("utf8"), chunks.join(""));
+  assert.equal(d.sawTerminal(), true);
+});
+
+test("SseTerminalDetector: a marker split across chunks is still detected", async () => {
+  const d = new SseTerminalDetector();
+  const frame = sseLine({ choices: [{ delta: {}, finish_reason: "length" }] });
+  const mid = Math.floor(frame.length / 2);
+  d.write(Buffer.from(frame.slice(0, mid), "utf8"));
+  await once(d, "data"); // the first half alone says nothing yet
+  assert.equal(d.sawTerminal(), false);
+  d.write(Buffer.from(frame.slice(mid), "utf8"));
+  await once(d, "data");
+  assert.equal(d.sawTerminal(), true);
 });

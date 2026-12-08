@@ -71,7 +71,7 @@ import {
   ANTHROPIC_PING_INTERVAL_MS,
   SsePingKeepAlive,
 } from "./sse-ping";
-import { SseUsageObserver } from "./sse-usage";
+import { SseTerminalDetector, SseUsageObserver } from "./sse-usage";
 import { requestJson, type JsonResponse } from "./http";
 import { detectWebTools } from "../web-tools/tools";
 import { runWebToolLoop, type LoopResult } from "../web-tools/loop";
@@ -2221,9 +2221,14 @@ export class ForwardingEngine {
     // and tears down `upRes` (same teardown guarantee as piping to res directly).
     const clientSink = new PassThrough({ highWaterMark: 0 });
     clientSink.pipe(res, { end: false });
+    // Set when the CLIENT's socket closed under us, so the pipeline failure
+    // below is attributed to the client instead of the upstream.
+    let clientGoneEarly = false;
     const onClientClose = () => {
-      if (!clientSink.destroyed)
+      if (!clientSink.destroyed) {
+        clientGoneEarly = true;
         clientSink.destroy(new Error("client disconnected"));
+      }
     };
     res.on("close", onClientClose);
 
@@ -2249,20 +2254,30 @@ export class ForwardingEngine {
       const e = err as NodeJS.ErrnoException;
       // ERR_STREAM_PREMATURE_CLOSE covers BOTH a client disconnect and an
       // upstream that closed mid-stream - same code, opposite meaning. Use the
-      // CLIENT's writable state to tell them apart: if the client is still
-      // writable, the UPSTREAM died and the client is waiting, so surface a
-      // terminal SSE `event: error` (headers are already 200; we can't change the
-      // status, but the client learns the stream ended abnormally instead of
-      // hanging). If the client is gone, it's a routine abort - nothing to write.
-      const clientGone =
-        res.writableEnded ||
-        (res as { destroyed?: boolean }).destroyed === true;
-      const premature = e.code === "ERR_STREAM_PREMATURE_CLOSE";
-      const routineAbort = premature && clientGone;
-      if (!routineAbort) {
+      // CLIENT's state (plus our own close handler) to tell them apart: if the
+      // client is still writable, the UPSTREAM died and the client is waiting,
+      // so surface a terminal SSE `event: error` (headers are already 200; we
+      // can't change the status, but the client learns the stream ended
+      // abnormally instead of hanging).
+      const clientGone = res.writableEnded || res.destroyed === true;
+      const clientAbort =
+        clientGoneEarly ||
+        (e.code === "ERR_STREAM_PREMATURE_CLOSE" && clientGone);
+      // A client hang-up is NOT an upstream failure when the upstream had
+      // already delivered its terminal event: the client hung up with the whole
+      // answer in hand, and the remaining bytes on the wire (a closing event,
+      // the upstream's FIN) were never needed. Called an upstream error, every
+      // such request would log a false failure.
+      const completed = clientAbort && usageObserver.sawTerminal();
+      if (!clientAbort) {
         this.logger.warn("stream_pipeline_error", { err: e.message });
+      } else if (completed) {
+        this.logger.debug("stream_client_closed_after_completion", {
+          provider: provider.id,
+          model: upstreamModel,
+        });
       }
-      if (!clientGone) {
+      if (!clientAbort && !clientGone) {
         try {
           res.write(
             `event: error\ndata: ${JSON.stringify({
@@ -2276,7 +2291,9 @@ export class ForwardingEngine {
       }
       // Always settle: the reservation must be reversed and the partial usage
       // observed so far attributed. Bytes already streamed are real usage.
-      settle(routineAbort ? "client disconnected" : e.message);
+      settle(
+        completed ? null : clientAbort ? "client disconnected" : e.message,
+      );
       try {
         if (!res.writableEnded) res.end();
       } catch {
@@ -2541,13 +2558,23 @@ export class ForwardingEngine {
     }
     const clientSink = new PassThrough({ highWaterMark: 0 });
     clientSink.pipe(res, { end: false });
+    let clientGoneEarly = false;
     const onClientClose = () => {
-      if (!clientSink.destroyed)
+      if (!clientSink.destroyed) {
+        clientGoneEarly = true;
         clientSink.destroy(new Error("client disconnected"));
+      }
     };
     res.on("close", onClientClose);
 
-    const stages = (ping ? [ping] : []) as NodeJS.ReadWriteStream[];
+    // This path forwards provider bytes untouched, so nothing else observes
+    // the stream's terminal event - watch for it purely to classify a client
+    // hang-up correctly (see the settle below).
+    const terminalDetector = new SseTerminalDetector();
+    const stages = [
+      terminalDetector,
+      ...(ping ? [ping] : []),
+    ] as NodeJS.ReadWriteStream[];
     streamPipeline([upRes, ...stages, clientSink], (err) => {
       res.off("close", onClientClose);
       if (!err) {
@@ -2560,15 +2587,25 @@ export class ForwardingEngine {
         return;
       }
       const e = err as NodeJS.ErrnoException;
-      const clientGone =
-        res.writableEnded ||
-        (res as { destroyed?: boolean }).destroyed === true;
-      const routineAbort =
-        e.code === "ERR_STREAM_PREMATURE_CLOSE" && clientGone;
-      if (!routineAbort)
+      const clientGone = res.writableEnded || res.destroyed === true;
+      const clientAbort =
+        clientGoneEarly ||
+        (e.code === "ERR_STREAM_PREMATURE_CLOSE" && clientGone);
+      // Same rule as streamConvert: a client that hung up after the upstream
+      // delivered its terminal event got the whole answer, so this is not an
+      // upstream failure.
+      const completed = clientAbort && terminalDetector.sawTerminal();
+      if (!clientAbort)
         this.logger.warn("pipe_stream_error", { err: e.message });
-      settle(routineAbort ? "client disconnected" : e.message);
-      if (!clientGone) {
+      else if (completed)
+        this.logger.debug("stream_client_closed_after_completion", {
+          provider: provider.id,
+          model: upstreamModel,
+        });
+      settle(
+        completed ? null : clientAbort ? "client disconnected" : e.message,
+      );
+      if (!clientAbort && !clientGone) {
         try {
           res.write(
             `event: error\ndata: ${JSON.stringify({

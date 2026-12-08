@@ -24,7 +24,7 @@ import { Logger } from "../logger";
 import { ThinkingConverter } from "../formats/thinking";
 import { ForwardingEngine, type ForwardContext } from "./engine";
 import { KeyHealthStore, hashKey } from "./key-health";
-import type { Model } from "../types";
+import type { Model, RequestLog } from "../types";
 import { WireKind } from "../types";
 import type { ProviderCredentialService } from "../services/provider-credentials";
 import { ProviderCredentialService as RealProviderCredentialService } from "../services/provider-credentials";
@@ -1256,7 +1256,9 @@ test("a 502 with no usable provider chain releases the projected quota", async (
 
 // A Writable that captures everything written, usable as the streaming `res`
 // (streamPipeline pipes the SSE bytes into it). Tracks headers + collected text.
-function streamRes() {
+// `onWrite` lets a test act the moment specific bytes reach the client (e.g.
+// hang up right after the terminal event), with no wall-clock waits.
+function streamRes(onWrite?: (text: string) => void) {
   const state = {
     statusCode: 0,
     headers: {} as Record<string, unknown>,
@@ -1265,6 +1267,7 @@ function streamRes() {
   const w = new Writable({
     write(chunk, _enc, cb) {
       state.text += chunk.toString("utf8");
+      onWrite?.(state.text);
       cb();
     },
   }) as Writable & {
@@ -1286,6 +1289,17 @@ function streamRes() {
     },
   });
   return { res: w, state };
+}
+
+// A promise plus its resolver, for signals (a span batch, a client hang-up)
+// that arrive from inside the forwarding engine instead of from a return value.
+// `Promise.withResolvers` is not in this project's ES2022 lib.
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve: (value: T) => void = () => {};
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
 }
 
 function codexEngineForServer(
@@ -1591,6 +1605,166 @@ test("pipeThrough SSE: a native event-stream that dies surfaces a terminal error
     closeDatabase(db);
     await new Promise<void>((r) => server.close(() => r()));
   }
+});
+
+// ===========================================================================
+// Client hang-up classification.
+//
+// Clients cancel a streaming response body the moment they have the terminal
+// event (finish_reason / [DONE] / message_stop), so whether their FIN beats the
+// upstream's own FIN is pure network timing. When the client wins, the pipeline
+// fails with "client disconnected" even though the caller received the whole
+// answer - that must not be logged as an upstream error. A mid-stream abort
+// still must be.
+// ===========================================================================
+
+// Drive one streaming request whose upstream emits `frames` and then keeps the
+// response OPEN, so the pipeline is still live when the client leaves. The
+// client hangs up as soon as one of `hangUpOn` reaches it, and the test awaits
+// the engine's own settlement signal (the exported span batch) instead of
+// sleeping.
+async function streamThenHangUp(opts: {
+  frames: string[];
+  clientPath: string;
+  isStream: boolean;
+  body: Record<string, unknown>;
+  hangUpOn: string[];
+}): Promise<{ log: RequestLog | undefined; spans: SpanDraft[]; text: string }> {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (const frame of opts.frames) res.write(frame);
+    // no end(): the upstream response stays open
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as AddressInfo).port;
+
+  const db = openDatabase(":memory:");
+  try {
+    createProvider(db, {
+      id: "up",
+      name: "up",
+      baseUrl: `http://127.0.0.1:${port}`,
+      apiKeys: ["k"],
+      catalogId: "openai",
+      retryAttempts: 1,
+    });
+    const created = createModel(db, {
+      alias: "test-model",
+      providers: [{ providerId: "up", upstreamModel: "up-1" }],
+    });
+    const spans: SpanDraft[] = [];
+    const settled = deferred<void>();
+    const engine = new ForwardingEngine(
+      db,
+      quietLogger(),
+      new ThinkingConverter(),
+      0,
+    );
+    engine.setTraceSink({
+      enqueue(batch) {
+        spans.push(...batch);
+        settled.resolve();
+      },
+      status() {
+        throw new Error("unexpected status call");
+      },
+      async testTrace() {
+        throw new Error("unexpected test call");
+      },
+      async flush() {},
+      dispose() {},
+    });
+
+    const hungUp = deferred<void>();
+    const { res, state } = streamRes((text) => {
+      if (opts.hangUpOn.some((marker) => text.includes(marker)))
+        hungUp.resolve();
+    });
+    await engine.forward(
+      { method: "POST", headers: {} } as never,
+      res as never,
+      {
+        ...ctxFor(getModel(db, created.id)!, opts.body, opts.clientPath),
+        isStream: opts.isStream,
+        trace: createTraceContext(true),
+        capture: true,
+      },
+    );
+    await hungUp.promise;
+    res.destroy(); // the client's socket goes away mid-pipeline
+    await settled.promise;
+    return { log: listRequestLogs(db)[0], spans, text: state.text };
+  } finally {
+    closeDatabase(db);
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+}
+
+const CHAT_TERMINAL_FRAMES = [
+  'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+  'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\n',
+  "data: [DONE]\n\n",
+];
+
+test("streaming: a client hang-up after the terminal event is not an upstream error", async () => {
+  const { log, spans, text } = await streamThenHangUp({
+    frames: CHAT_TERMINAL_FRAMES,
+    clientPath: "/v1/messages",
+    isStream: true,
+    body: {
+      model: "test-model",
+      stream: true,
+      max_tokens: 16,
+      messages: [{ role: "user", content: "hi" }],
+    },
+    hangUpOn: ["message_stop", "[DONE]"],
+  });
+  assert.ok(text.includes("message_stop"), "expected the terminal event");
+  assert.equal(log?.status, 200);
+  assert.equal(log?.error, null);
+  assert.equal(log?.outputTokens, 2);
+  const attempt = spans.find((s) => s.kind === "client")!;
+  assert.equal(attempt.attributes["gateway.outcome"], "ok");
+  assert.equal(attempt.status.ok, true);
+  assert.equal(attempt.attributes["error.message"], undefined);
+});
+
+test("streaming: a client hang-up MID-stream is still an upstream error", async () => {
+  // No finish_reason/[DONE]: the answer was incomplete when the client left.
+  const { log, spans } = await streamThenHangUp({
+    frames: ['data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'],
+    clientPath: "/v1/chat/completions",
+    isStream: true,
+    body: {
+      model: "test-model",
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    },
+    hangUpOn: ['"content":"hi"'],
+  });
+  assert.equal(log?.status, 200);
+  assert.equal(log?.error, "client disconnected");
+  const attempt = spans.find((s) => s.kind === "client")!;
+  assert.equal(attempt.attributes["gateway.outcome"], "error");
+  assert.equal(attempt.attributes["error.message"], "client disconnected");
+});
+
+test("pipeThrough SSE: a client hang-up after the terminal event is not an upstream error", async () => {
+  // isStream=false but the upstream answers with an event-stream -> the
+  // passthrough path, which has its own settlement and its own detector.
+  const { log, spans } = await streamThenHangUp({
+    frames: CHAT_TERMINAL_FRAMES,
+    clientPath: "/v1/messages",
+    isStream: false,
+    body: { model: "test-model", messages: [{ role: "user", content: "hi" }] },
+    hangUpOn: ["[DONE]"],
+  });
+  assert.equal(log?.status, 200);
+  assert.equal(log?.error, null);
+  const attempt = spans.find((s) => s.kind === "client")!;
+  assert.equal(attempt.attributes["gateway.outcome"], "ok");
 });
 
 // ===========================================================================
