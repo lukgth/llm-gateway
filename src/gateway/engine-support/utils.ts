@@ -17,7 +17,7 @@ import type { Transform } from "stream";
 import type { IncomingMessage } from "http";
 import type { Provider } from "../../types";
 import { endpointPathFor, composeUrl, type ResolveUrl } from "../../providers";
-import { captureResponse } from "../debug-capture";
+import { distillResponse, type ResponseSummary } from "../debug-capture";
 import type { Fmt } from "./types";
 
 export const HOP_BY_HOP = new Set([
@@ -85,9 +85,9 @@ export function makeResolve(provider: Provider, hopPath: string): ResolveUrl {
 // Debug capture must never break the response path - swallow any error.
 export function safeCaptureResponse(
   parsed: Record<string, unknown>,
-): string | undefined {
+): ResponseSummary | undefined {
   try {
-    return captureResponse(parsed);
+    return distillResponse(parsed);
   } catch {
     return undefined;
   }

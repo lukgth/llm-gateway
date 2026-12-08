@@ -9,6 +9,7 @@ import type {
 } from "../../types";
 import type { ProviderAdapter } from "../../providers";
 import type { TraceContext } from "../../tracing/types";
+import type { RequestDistill, ResponseSummary } from "../debug-capture";
 import type {
   RequestTransform,
   ResponseTransform,
@@ -86,8 +87,9 @@ export interface ForwardContext {
    *  When present it enables the per-transformation trace and ties the trace,
    *  attempts, and the final summary line together. */
   reqId?: string;
-  /** Distilled client request JSON, computed once when debug is on. */
-  debugRequest?: string | null;
+  /** Distilled client request, computed once when capture is on. Serialized
+   *  per sink (windowed for the DB, lossless for traces) at log time. */
+  debugRequest?: RequestDistill | null;
   /** Web-tools config; when enabled, requests carrying the hosted web_search /
    *  web_fetch tools are handled by the gateway's loop against the selected
    *  web provider (see ./web-providers). */
@@ -110,7 +112,7 @@ export interface AttemptResult {
   cachedTokens?: number | null;
   /** Prompt-cache write/creation tokens (subset of inputTokens); null if unknown. */
   cacheWriteTokens?: number | null;
-  debugResponse?: string | null;
+  debugResponse?: ResponseSummary | null;
   reason?: string;
   error?: string | null;
   /** Hash of the upstream key used, so forward() can record its health. */

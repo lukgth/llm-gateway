@@ -1,77 +1,101 @@
-// Debug capture: distills the client request and the model response into
-// compact, truncated JSON blobs for the Request Logs debug view. This is
-// opt-in (settings.debugLogging) because it stores message content.
+// Debug capture: distills the client request and the model response into a
+// compact JSON tree for two consumers with opposite constraints:
+//
+//   - request_logs.debug_request / debug_response (SQLite rows, retained for
+//     requestLogRetentionDays): tight per-string and whole-blob caps, and it
+//     drops middle messages when a conversation does not fit.
+//   - trace export (one network payload, bounded by the collector's request-size
+//     cap): keeps everything, and only shortens individual strings - never drops
+//     messages - when the blob would exceed the wire budget.
+//
+// Distillation therefore keeps raw strings by reference and defers every cap to
+// the serializer, which takes a budget from the caller.
 //
 // Nothing here buffers the response stream - the streaming side is fed by the
 // SseUsageObserver, which taps each SSE event as it passes through. This module
-// only provides (a) request distillation from the already-parsed client body
-// and (b) response distillation from a non-streaming parsed body.
+// only provides (a) request distillation from the already-parsed client body and
+// (b) response distillation from a parsed body or a pre-built stream summary.
 
-// Per-field cap. Big enough to show structure + tool calls + the head of long
-// content; small enough to keep the DB bounded. Truncation is marked inline.
-export const MAX_DEBUG_FIELD = 64_000;
-const MAX_STR = 2_000; // per individual string (a message's text, an arg blob)
-// Message-window budget so a long conversation can't blow past the field cap.
+// Per-field cap for the DB blob. Big enough to show structure + tool calls + the
+// head of long content; small enough to keep the SQLite rows bounded.
+const MAX_DB_STRING = 2_000;
+const MAX_DB_BLOB = 64_000;
+
+// Trace blobs go to a collector over the network instead of into a row, so the
+// only real ceiling is the request-size cap (Langfuse Cloud: 5MB per request).
+// One budget per field leaves room for both fields plus the OTLP envelope in a
+// single span.
+const MAX_TRACE_FIELD = 1_000_000;
+
+// Message-window budget so a long conversation can't blow past the DB field cap.
 // We keep the FIRST few messages unconditionally (system/setup turns that frame
 // the whole conversation) plus the most recent ones (the live context), with a
 // marker noting how many middle turns were dropped.
 const KEEP_HEAD = 5; // always-kept opening messages
 const KEEP_TAIL = 35; // most-recent messages
 
-// Truncate a string with a visible marker so debuggers know it was clipped.
-function clip(s: string, max = MAX_STR): string {
-  if (s.length <= max) return s;
-  return `${s.slice(0, max)}…[+${s.length - max} chars]`;
+// Never shorten a string below this while shrinking a blob to fit.
+const SHRINK_FLOOR = 64;
+
+export interface ContentBudget {
+  /** Cap for one individual string (a message body, a tool argument blob). */
+  maxString: number;
+  /** Cap for the serialized blob as a whole. */
+  maxBlob: number;
+  /** How a serialized size is counted: chars for a TEXT column, bytes on the wire. */
+  unit: "chars" | "bytes";
+  /** Overflow strategy: window = drop middle messages, shrink = shorten strings. */
+  overflow: "window" | "shrink";
 }
 
-// Serialize the distilled summary, always returning VALID JSON. On overflow it
-// does NOT slice the serialized string (that yields un-parseable JSON). If the
-// summary carries a `messages` array (the usual bloat source), it drops older
-// messages a chunk at a time until the blob fits, so the result stays a
-// browsable tree. Only when even a message-free summary overflows does it fall
-// back to a small valid marker object.
-function pack(obj: unknown): string {
-  const fits = (o: unknown): string | null => {
-    let s: string;
-    try {
-      s = JSON.stringify(o);
-    } catch {
-      return null;
-    }
-    return s.length <= MAX_DEBUG_FIELD ? s : null;
-  };
+/** The Request Logs debug blob: bounded so 30 days of rows stay small. */
+export const DEBUG_BUDGET: ContentBudget = {
+  maxString: MAX_DB_STRING,
+  maxBlob: MAX_DB_BLOB,
+  unit: "chars",
+  overflow: "window",
+};
 
-  const first = fits(obj);
-  if (first) return first;
+/** The trace payload: complete, up to one collector-request worth of bytes. */
+export const TRACE_BUDGET: ContentBudget = {
+  maxString: MAX_TRACE_FIELD,
+  maxBlob: MAX_TRACE_FIELD,
+  unit: "bytes",
+  overflow: "shrink",
+};
 
-  // Structured degradation: keep the first KEEP_HEAD messages unconditionally,
-  // then shrink the recent-tail window until the blob fits. The opening turns
-  // (system/setup) are preserved even under heavy truncation.
-  const maybe = obj as Record<string, unknown> | null;
-  if (maybe && typeof maybe === "object" && Array.isArray(maybe.messages)) {
-    const base = maybe as Record<string, unknown> & { messages: unknown[] };
-    for (let tail = KEEP_TAIL; tail >= 0; tail = Math.floor(tail / 2)) {
-      const s = fits({
-        ...base,
-        messages: windowMessages(base.messages, KEEP_HEAD, tail),
-      });
-      if (s) return s;
-      if (tail === 0) break;
-    }
-  }
+const measure = (s: string, unit: ContentBudget["unit"]): number =>
+  unit === "bytes" ? Buffer.byteLength(s, "utf8") : s.length;
 
-  // Last resort: a compact, always-parseable marker (e.g. one giant single
-  // message). _preview is a JSON-escaped string, so the whole thing parses.
-  let raw = "";
+// Truncate a string with a visible marker so readers know it was clipped.
+function clip(s: string, max: number): string {
+  if (s.length <= max) return s;
+  return `${s.slice(0, max)}${truncationMarker(s.length - max)}`;
+}
+
+/** The inline marker appended to a clipped string. */
+export function truncationMarker(dropped: number): string {
+  return `…[+${dropped} chars]`;
+}
+
+function stringify(value: unknown): string | null {
   try {
-    raw = JSON.stringify(obj);
+    return JSON.stringify(value) ?? null;
   } catch {
-    return '{"_error":"unserializable"}';
+    return null;
   }
-  return JSON.stringify({
-    _truncated: `payload exceeded ${MAX_DEBUG_FIELD} chars (was ${raw.length})`,
-    _preview: raw.slice(0, 4_000),
-  });
+}
+
+// Cap every string in the tree, preserving its shape.
+function applyCap(value: unknown, max: number): unknown {
+  if (typeof value === "string") return clip(value, max);
+  if (Array.isArray(value)) return value.map((v) => applyCap(v, max));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[k] = applyCap(v, max);
+    return out;
+  }
+  return value;
 }
 
 // Trim a distilled messages array to KEEP_HEAD opening turns + `tail` most
@@ -91,22 +115,130 @@ function windowMessages<T>(
   ];
 }
 
-// Reduce a message `content` field (string or array of parts) to a compact,
-// truncated shape across Anthropic / OpenAI / Responses.
+// Save-space fallback shared by both strategies: a compact, always-parseable
+// marker object rather than a sliced (un-parseable) JSON string.
+function truncatedMarker(raw: string, budget: ContentBudget): string {
+  return JSON.stringify({
+    _truncated: `payload exceeded ${budget.maxBlob} ${budget.unit} (was ${measure(raw, budget.unit)})`,
+    _preview: raw.slice(0, 4_000),
+  });
+}
+
+// DB strategy: cap the strings, then drop older messages a chunk at a time so
+// the result stays a browsable tree.
+function packWindowed(value: unknown, budget: ContentBudget): string {
+  const capped = applyCap(value, budget.maxString);
+  const fits = (o: unknown): string | null => {
+    const s = stringify(o);
+    return s !== null && s.length <= budget.maxBlob ? s : null;
+  };
+
+  const first = fits(capped);
+  if (first) return first;
+
+  const maybe = capped as Record<string, unknown> | null;
+  if (maybe && typeof maybe === "object" && Array.isArray(maybe.messages)) {
+    const base = maybe as Record<string, unknown> & { messages: unknown[] };
+    for (let tail = KEEP_TAIL; tail >= 0; tail = Math.floor(tail / 2)) {
+      const s = fits({
+        ...base,
+        messages: windowMessages(base.messages, KEEP_HEAD, tail),
+      });
+      if (s) return s;
+      if (tail === 0) break;
+    }
+  }
+
+  const raw = stringify(capped);
+  return truncatedMarker(raw ?? "", budget);
+}
+
+// Every string length in the tree, so the cap can be solved arithmetically
+// instead of searching by re-serializing the whole payload.
+function stringLengths(value: unknown, out: number[] = []): number[] {
+  if (typeof value === "string") out.push(value.length);
+  else if (Array.isArray(value)) for (const v of value) stringLengths(v, out);
+  else if (value && typeof value === "object")
+    for (const v of Object.values(value)) stringLengths(v, out);
+  return out;
+}
+
+// Largest per-string cap whose total (sum of clamped lengths) fits `allowance`:
+// the inequality is monotone in the cap, so bisect the arithmetic.
+function capForAllowance(lengths: number[], allowance: number): number {
+  let longest = 0;
+  for (const n of lengths) if (n > longest) longest = n;
+  const kept = (cap: number): number => {
+    let total = 0;
+    for (const n of lengths) total += n < cap ? n : cap;
+    return total;
+  };
+  if (kept(longest) <= allowance) return longest;
+  let lo = 0;
+  let hi = longest;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >>> 1;
+    if (kept(mid) <= allowance) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Trace strategy: keep every message and shorten the longest strings just enough
+// to fit, so the exported trace always carries the full conversation structure.
+function packShrunk(value: unknown, budget: ContentBudget): string {
+  const whole = stringify(applyCap(value, budget.maxString));
+  if (whole !== null && measure(whole, budget.unit) <= budget.maxBlob)
+    return whole;
+
+  // The budget left for string content is what the same tree occupies with every
+  // string emptied. Markers and JSON escaping are not in that estimate, so the
+  // remaining overshoot is subtracted and the cap re-solved (at most a few
+  // times; the tree is serialized only on overflow).
+  const empty = stringify(applyCap(value, 0)) ?? "";
+  const lengths = stringLengths(value);
+  let allowance = budget.maxBlob - measure(empty, budget.unit);
+  let cap = 0;
+  let raw = empty;
+  for (let round = 0; round < 3 && allowance > 0; round++) {
+    const next = Math.max(SHRINK_FLOOR, capForAllowance(lengths, allowance));
+    if (round > 0 && next >= cap) break;
+    cap = next;
+    raw = stringify(applyCap(value, cap)) ?? "";
+    const over = measure(raw, budget.unit) - budget.maxBlob;
+    if (over <= 0) return raw;
+    allowance -= over;
+  }
+  return truncatedMarker(raw, budget);
+}
+
+/** Serialize a distilled payload for one sink. */
+export function serializeContent(
+  value: unknown,
+  budget: ContentBudget = DEBUG_BUDGET,
+): string {
+  return budget.overflow === "window"
+    ? packWindowed(value, budget)
+    : packShrunk(value, budget);
+}
+
+// Reduce a message `content` field (string or array of parts) to a compact shape
+// across Anthropic / OpenAI / Responses. Strings are kept whole here - the
+// serializer applies the cap.
 function summarizeContent(content: unknown): unknown {
   if (content == null) return null;
-  if (typeof content === "string") return clip(content);
-  if (!Array.isArray(content)) return clip(JSON.stringify(content));
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return stringify(content) ?? String(content);
   return content.map((part) => {
-    if (!part || typeof part !== "object") return clip(String(part));
+    if (!part || typeof part !== "object") return String(part);
     const p = part as Record<string, unknown>;
     const type = typeof p.type === "string" ? p.type : "?";
-    if (typeof p.text === "string") return { type, text: clip(p.text) };
+    if (typeof p.text === "string") return { type, text: p.text };
     if (type === "tool_use" || type === "tool_call")
       return {
         type,
         name: p.name ?? (p.function as Record<string, unknown>)?.name,
-        input: clip(JSON.stringify(p.input ?? p.arguments ?? {})),
+        input: stringify(p.input ?? p.arguments ?? {}) ?? "{}",
       };
     if (type === "tool_result")
       return {
@@ -115,15 +247,32 @@ function summarizeContent(content: unknown): unknown {
         content: summarizeContent(p.content),
       };
     if (type.includes("image")) return { type, image: "<omitted>" };
-    return { type, ...clipUnknownPart(p) };
+    return { type, ...summarizeUnknownPart(p) };
   });
 }
 
-function clipUnknownPart(p: Record<string, unknown>): Record<string, unknown> {
+// A binary payload (inline PDF/image/document) must never reach a serializer:
+// base64 would eat the whole budget and shows nothing useful. Keep the shape and
+// the media type, drop the bytes.
+function summarizeSource(
+  source: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...source };
+  if (typeof out.data === "string" && out.data.length > 200)
+    out.data = "<omitted>";
+  return out;
+}
+
+function summarizeUnknownPart(
+  p: Record<string, unknown>,
+): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(p)) {
     if (k === "type") continue;
-    out[k] = typeof v === "string" ? clip(v, 300) : v;
+    out[k] =
+      v && typeof v === "object" && !Array.isArray(v)
+        ? summarizeSource(v as Record<string, unknown>)
+        : v;
   }
   return out;
 }
@@ -144,42 +293,39 @@ function summarizeTools(tools: unknown): unknown {
     return {
       name: fn.name,
       description:
-        typeof fn.description === "string"
-          ? clip(fn.description, 300)
-          : undefined,
+        typeof fn.description === "string" ? fn.description : undefined,
       params: Object.keys(props),
     };
   });
 }
 
+/** A distilled request body: the shape both serializers compact. */
+export type RequestDistill = Record<string, unknown>;
+
 // Distill the client request body - what the client actually supplied to the
 // model. Captures messages, system prompt, tools, tool_choice and sampling.
-export function captureRequest(body: Record<string, unknown>): string {
+export function distillRequest(body: Record<string, unknown>): RequestDistill {
   const messages = Array.isArray(body.messages)
-    ? windowMessages(
-        (body.messages as Array<Record<string, unknown>>).map((m) => ({
-          role: m.role,
-          content: summarizeContent(m.content),
-          ...(m.tool_calls
-            ? { tool_calls: summarizeContent(m.tool_calls) }
-            : {}),
-          ...(m.name ? { name: m.name } : {}),
-        })),
-      )
+    ? (body.messages as Array<Record<string, unknown>>).map((m) => ({
+        role: m.role,
+        content: summarizeContent(m.content),
+        ...(m.tool_calls ? { tool_calls: summarizeContent(m.tool_calls) } : {}),
+        ...(m.name ? { name: m.name } : {}),
+      }))
     : undefined;
 
   // Responses API uses `input` + `instructions` instead of messages/system.
   const input =
     body.input !== undefined ? summarizeContent(body.input) : undefined;
 
-  const summary = {
+  return {
     model: body.model,
     stream: body.stream === true,
     ...(body.system !== undefined
       ? { system: summarizeContent(body.system) }
       : {}),
     ...(typeof body.instructions === "string"
-      ? { instructions: clip(body.instructions) }
+      ? { instructions: body.instructions }
       : {}),
     ...(messages ? { messages } : {}),
     ...(input !== undefined ? { input } : {}),
@@ -192,6 +338,8 @@ export function captureRequest(body: Record<string, unknown>): string {
     ...(body.temperature !== undefined
       ? { temperature: body.temperature }
       : {}),
+    ...(body.top_p !== undefined ? { top_p: body.top_p } : {}),
+    ...(body.stop !== undefined ? { stop: body.stop } : {}),
     ...(body.max_tokens !== undefined ? { max_tokens: body.max_tokens } : {}),
     ...(body.max_completion_tokens !== undefined
       ? { max_completion_tokens: body.max_completion_tokens }
@@ -202,7 +350,6 @@ export function captureRequest(body: Record<string, unknown>): string {
     ...(body.reasoning !== undefined ? { reasoning: body.reasoning } : {}),
     ...(body.thinking !== undefined ? { thinking: body.thinking } : {}),
   };
-  return pack(summary);
 }
 
 export interface ResponseSummary {
@@ -214,7 +361,9 @@ export interface ResponseSummary {
 
 // Distill a non-streaming parsed response (Anthropic / OpenAI / Responses) into
 // text + tool calls + stop reason.
-export function captureResponse(parsed: Record<string, unknown>): string {
+export function distillResponse(
+  parsed: Record<string, unknown>,
+): ResponseSummary {
   const s: ResponseSummary = {};
   const texts: string[] = [];
   const tools: Array<{ name?: unknown; arguments?: string }> = [];
@@ -275,17 +424,8 @@ export function captureResponse(parsed: Record<string, unknown>): string {
   }
 
   const text = texts.join("");
-  if (text) s.text = clip(text);
-  if (tools.length)
-    s.toolCalls = tools.map((t) => ({
-      name: t.name,
-      arguments: t.arguments ? clip(t.arguments) : t.arguments,
-    }));
-  return pack(s);
-}
-
-// Cap a pre-built response summary (from the streaming observer) to the field
-// limit. Text/args are already per-string clipped by the observer.
-export function packResponseSummary(s: ResponseSummary): string {
-  return pack(s);
+  if (text) s.text = text;
+  if (tools.length) s.toolCalls = tools;
+  if (s.refusal === undefined) delete s.refusal;
+  return s;
 }

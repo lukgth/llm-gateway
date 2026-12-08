@@ -20,14 +20,16 @@
 
 import { Transform, type TransformCallback } from "stream";
 import { normalizeUsage, type NormalizedUsage } from "../formats/tokens";
-import type { ResponseSummary } from "./debug-capture";
+import { truncationMarker, type ResponseSummary } from "./debug-capture";
 
 export type StreamUsage = NormalizedUsage;
 
 // Per-string cap while accumulating streamed text/args, so a runaway stream
-// can't grow the in-memory buffers without bound.
-const CAPTURE_TEXT_CAP = 4_000;
-const CAPTURE_ARG_CAP = 4_000;
+// can't grow the in-memory buffers without bound. This only bounds memory: the
+// DB serializer clips to its own budget afterwards, while trace capture wants
+// the whole answer, so the ceiling sits at one trace payload.
+const CAPTURE_TEXT_CAP = 1_000_000;
+const CAPTURE_ARG_CAP = 1_000_000;
 
 // Split SSE `data:` payloads out of a byte stream. Buffers RAW bytes and frames
 // on `\n` before decoding: a chunk boundary can land mid multi-byte UTF-8
@@ -124,12 +126,18 @@ export class SseUsageObserver extends Transform {
   // --- optional debug capture (off unless enabled) ---
   private readonly capture: boolean;
   private text = "";
+  private textDropped = 0;
   private stopReason: unknown = undefined;
   // Tool calls keyed by streaming index or a stable Responses item identity.
   private responseToolKeys = new Map<string, string>();
   private tools = new Map<
     number | string,
-    { name?: unknown; arguments: string; sawArguments: boolean }
+    {
+      name?: unknown;
+      arguments: string;
+      sawArguments: boolean;
+      dropped: number;
+    }
   >();
 
   constructor(opts?: { capture?: boolean }) {
@@ -143,10 +151,15 @@ export class SseUsageObserver extends Transform {
     if (!this.capture) return null;
     const toolCalls = [...this.tools.values()].map((t) => ({
       name: t.name,
-      arguments: t.arguments,
+      arguments: t.dropped
+        ? `${t.arguments}${truncationMarker(t.dropped)}`
+        : t.arguments,
     }));
     const s: ResponseSummary = {};
-    if (this.text) s.text = this.text;
+    if (this.text)
+      s.text = this.textDropped
+        ? `${this.text}${truncationMarker(this.textDropped)}`
+        : this.text;
     if (toolCalls.length) s.toolCalls = toolCalls;
     if (this.stopReason !== undefined) s.stopReason = this.stopReason;
     return s.text || s.toolCalls || s.stopReason !== undefined ? s : null;
@@ -229,20 +242,34 @@ export class SseUsageObserver extends Transform {
   // the wire formats. Best-effort: any unrecognised shape is ignored.
   private captureEvent(obj: Record<string, unknown>): void {
     const addText = (s: unknown) => {
-      if (typeof s === "string" && s && this.text.length < CAPTURE_TEXT_CAP)
-        this.text += s.slice(0, CAPTURE_TEXT_CAP - this.text.length);
+      if (typeof s !== "string" || !s) return;
+      const room = CAPTURE_TEXT_CAP - this.text.length;
+      if (room <= 0) {
+        this.textDropped += s.length;
+        return;
+      }
+      if (s.length > room) {
+        this.textDropped += s.length - room;
+        this.text += s.slice(0, room);
+        return;
+      }
+      this.text += s;
     };
     const addArg = (idx: number | string, name: unknown, frag: unknown) => {
       let t = this.tools.get(idx);
       if (!t) {
-        t = { name, arguments: "", sawArguments: false };
+        t = { name, arguments: "", sawArguments: false, dropped: 0 };
         this.tools.set(idx, t);
       }
       if (name !== undefined && t.name === undefined) t.name = name;
       if (typeof frag === "string" && frag) {
         t.sawArguments = true;
-        if (t.arguments.length < CAPTURE_ARG_CAP)
-          t.arguments += frag.slice(0, CAPTURE_ARG_CAP - t.arguments.length);
+        const room = CAPTURE_ARG_CAP - t.arguments.length;
+        if (room <= 0) t.dropped += frag.length;
+        else if (frag.length > room) {
+          t.dropped += frag.length - room;
+          t.arguments += frag.slice(0, room);
+        } else t.arguments += frag;
       }
     };
 

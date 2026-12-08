@@ -8,6 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { truncationMarker } from "./debug-capture";
 import { SseTerminalDetector, SseUsageObserver } from "./sse-usage";
 import { readResponseUsage } from "../formats/tokens";
 
@@ -604,15 +605,15 @@ test("Responses done-only snapshots retain arguments without added or delta even
   });
 });
 
-test("Responses capture caps oversized deltas and does not append terminal snapshots", () => {
+test("Responses capture keeps deltas whole and does not append terminal snapshots", () => {
   const o = new SseUsageObserver({ capture: true });
-  const prefix = "a".repeat(3_999);
+  const args = "a".repeat(5_000);
   feed(o, [
     sseLine({ type: "response.output_text.delta", delta: "x".repeat(4_100) }),
     sseLine({
       type: "response.function_call_arguments.delta",
       output_index: 0,
-      delta: prefix,
+      delta: args,
     }),
     sseLine({
       type: "response.function_call_arguments.delta",
@@ -625,14 +626,37 @@ test("Responses capture caps oversized deltas and does not append terminal snaps
       item: {
         type: "function_call",
         name: "large",
-        arguments: prefix + "bcdef",
+        arguments: args + "bcdef",
       },
     }),
   ]);
+  // The terminal snapshot is not appended a second time, and nothing is clipped
+  // below the in-memory ceiling: the response sink decides the final budget.
   assert.deepEqual(o.responseSummary(), {
-    text: "x".repeat(4_000),
-    toolCalls: [{ name: "large", arguments: prefix + "b" }],
+    text: "x".repeat(4_100),
+    toolCalls: [{ name: "large", arguments: args + "bcdef" }],
   });
+});
+
+test("stream capture marks text and arguments clipped at the memory ceiling", () => {
+  const o = new SseUsageObserver({ capture: true });
+  const cap = 1_000_000;
+  feed(o, [
+    sseLine({
+      type: "response.output_text.delta",
+      delta: "y".repeat(cap + 50),
+    }),
+    sseLine({
+      type: "response.function_call_arguments.delta",
+      output_index: 0,
+      delta: "z".repeat(cap + 7),
+    }),
+  ]);
+  const summary = o.responseSummary();
+  assert.equal(summary?.text, "y".repeat(cap) + truncationMarker(50));
+  assert.deepEqual(summary?.toolCalls, [
+    { name: undefined, arguments: "z".repeat(cap) + truncationMarker(7) },
+  ]);
 });
 
 // --- terminal-event detection -------------------------------------------------

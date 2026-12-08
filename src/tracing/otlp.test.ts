@@ -1,8 +1,39 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { encodeSpans, randomHex, resolveTarget, type OtlpConfig } from "./otlp";
+import {
+  encodeBody,
+  randomHex,
+  resolveTarget,
+  spanObject,
+  type OtlpConfig,
+} from "./otlp";
 import { sessionIdFrom } from "./span";
 import type { SpanDraft } from "./types";
+
+interface EncodedSpan {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  kind: number;
+  startTimeUnixNano: string;
+  endTimeUnixNano: string;
+  attributes: Array<{ key: string; value: Record<string, unknown> }>;
+  status: { code: number; message?: string };
+}
+
+// The export body is assembled from pre-serialized spans; tests read it back as
+// the OTLP object shape they assert on.
+function encode(
+  cfg: OtlpConfig,
+  spans: SpanDraft[],
+): { resourceSpans: Array<{ scopeSpans: Array<{ spans: EncodedSpan[] }> }> } {
+  return JSON.parse(
+    encodeBody(
+      cfg,
+      spans.map((span) => JSON.stringify(spanObject(cfg, span))),
+    ),
+  );
+}
 
 const cfg: OtlpConfig = {
   enabled: true,
@@ -72,7 +103,7 @@ test("OTLP encodes typed attributes, hierarchy and backend-specific metadata", (
     parentSpanId: root.spanId,
     status: { ok: true },
   };
-  const [attempt, generation] = encodeSpans(cfg, [child, root]).resourceSpans[0]
+  const [attempt, generation] = encode(cfg, [child, root]).resourceSpans[0]
     .scopeSpans[0].spans;
   assert.match(generation.traceId, /^[0-9a-f]{32}$/);
   assert.match(generation.spanId, /^[0-9a-f]{16}$/);
@@ -100,7 +131,7 @@ test("OTLP encodes typed attributes, hierarchy and backend-specific metadata", (
   assert.deepEqual(attrs["langfuse.observation.cost_details"], {
     stringValue: '{"total":0.02}',
   });
-  const generic = encodeSpans({ ...cfg, backend: "generic" }, [root])
+  const generic = encode({ ...cfg, backend: "generic" }, [root])
     .resourceSpans[0].scopeSpans[0].spans[0];
   assert.equal(
     generic.attributes.some(({ key }) => key.startsWith("langfuse.")),
@@ -120,8 +151,8 @@ test("Langfuse user attribution prefers the owning user over the key name", () =
     status: { ok: true },
   });
   const userId = (attrs: SpanDraft["attributes"]) => {
-    const encoded = encodeSpans(cfg, [span(attrs)]).resourceSpans[0]
-      .scopeSpans[0].spans[0].attributes;
+    const encoded = encode(cfg, [span(attrs)]).resourceSpans[0].scopeSpans[0]
+      .spans[0].attributes;
     return encoded.find(({ key }) => key === "langfuse.user.id")?.value
       .stringValue;
   };
@@ -156,4 +187,45 @@ test("session ID prefers structured metadata and falls back past empty values", 
     "x".repeat(200),
   );
   assert.equal(sessionIdFrom({ user: 17 }), null);
+});
+
+test("Langfuse carries captured content once, generic keeps the neutral copy", () => {
+  const content = `{"messages":[{"role":"user","content":"${"y".repeat(4_000)}"}]}`;
+  const span: SpanDraft = {
+    traceId: randomHex(16),
+    spanId: randomHex(8),
+    kind: "server",
+    name: "model",
+    startMs: 1780000000000,
+    durationMs: 5,
+    attributes: {
+      "gateway.request_content": content,
+      "gateway.response_content": '{"text":"ok"}',
+    },
+    status: { ok: true },
+  };
+  const body = (backend: OtlpConfig["backend"]) =>
+    encodeBody({ ...cfg, backend }, [
+      JSON.stringify(spanObject({ ...cfg, backend }, span)),
+    ]);
+  const langfuse = body("langfuse");
+  const keys = JSON.parse(
+    langfuse,
+  ).resourceSpans[0].scopeSpans[0].spans[0].attributes.map(
+    (attr: { key: string }) => attr.key,
+  );
+  assert.equal(keys.includes("gateway.request_content"), false);
+  assert.equal(keys.includes("langfuse.observation.input"), true);
+  // 40 occurrences of the marker in the content, and exactly one copy on the wire.
+  assert.equal(langfuse.split("y".repeat(100)).length - 1, 40);
+
+  const generic = body("generic");
+  const genericKeys = JSON.parse(
+    generic,
+  ).resourceSpans[0].scopeSpans[0].spans[0].attributes.map(
+    (attr: { key: string }) => attr.key,
+  );
+  assert.equal(genericKeys.includes("gateway.request_content"), true);
+  assert.equal(genericKeys.includes("langfuse.observation.input"), false);
+  assert.equal(generic.split("y".repeat(100)).length - 1, 40);
 });

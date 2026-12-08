@@ -118,7 +118,14 @@ import {
 } from "../services/anthropic/count-tokens";
 import { logUpstreamNon2xx } from "./engine-support/log-upstream-error";
 import { emptyUpstreamResponseReason } from "./engine-support/empty-response";
-import { captureRequest, packResponseSummary } from "./debug-capture";
+import {
+  DEBUG_BUDGET,
+  TRACE_BUDGET,
+  distillRequest,
+  serializeContent,
+  type ContentBudget,
+  type ResponseSummary,
+} from "./debug-capture";
 import type {
   ChainEntry,
   Route,
@@ -472,7 +479,7 @@ export class ForwardingEngine {
     ctx.capture = ctx.debug || ctx.trace?.captureContent === true;
     if (ctx.capture) {
       try {
-        ctx.debugRequest = captureRequest(ctx.requestBody);
+        ctx.debugRequest = distillRequest(ctx.requestBody);
       } catch {
         ctx.debugRequest = null;
       }
@@ -1041,7 +1048,7 @@ export class ForwardingEngine {
     // alias (which is what the client sent, not what was attempted).
     if (ctx.capture && first) {
       try {
-        ctx.debugRequest = captureRequest({
+        ctx.debugRequest = distillRequest({
           ...ctx.requestBody,
           model: first.upstreamModel,
         });
@@ -1233,14 +1240,14 @@ export class ForwardingEngine {
       };
       // Debug capture reflects what the PROVIDER actually received, not the raw
       // client body: re-distill from the converted+built body (Messages/Chat/
-      // Responses - captureRequest branches on shape). Overwrites the up-front
+      // Responses - distillRequest branches on shape). Overwrites the up-front
       // client-body capture (forward()); on failover the last attempt's body
       // wins, matching the provider the log row attributes. Never throws into
       // the attempt. Both recordLog sites (buffered + streaming settle) read
       // ctx.debugRequest, so this flows to both with no signature change.
       if (ctx.capture) {
         try {
-          ctx.debugRequest = captureRequest(built.body);
+          ctx.debugRequest = distillRequest(built.body);
         } catch {
           /* keep the up-front client-body capture as fallback */
         }
@@ -2175,17 +2182,11 @@ export class ForwardingEngine {
       clearInterval(idleTimer);
       const usage = usageObserver.usage(ctx.inputTokens);
       this.settleUsage(ctx, provider, usage);
-      let debugResponse: string | null = null;
-      if (ctx.capture) {
-        const summary = usageObserver.responseSummary();
-        if (summary) {
-          try {
-            debugResponse = packResponseSummary(summary);
-          } catch {
-            debugResponse = null;
-          }
-        }
-      }
+      // Serialized per sink in recordLog: the DB gets a windowed blob, the trace
+      // gets the whole answer.
+      const debugResponse = ctx.capture
+        ? usageObserver.responseSummary()
+        : null;
       traceAttempt(error);
       this.recordLog(
         ctx,
@@ -2319,7 +2320,7 @@ export class ForwardingEngine {
     output?: number;
     cached?: number;
     cacheWrite?: number;
-    debugResponse?: string | null;
+    debugResponse?: ResponseSummary | null;
     // Set (and every other field omitted) when the upstream body was
     // structurally empty for its format - see emptyUpstreamResponseReason.
     // Nothing has been written to `res` yet in this case; the caller is
@@ -3425,7 +3426,7 @@ export class ForwardingEngine {
     cacheWriteTokens: number | null,
     error: string | null,
     startedAt?: number,
-    debugResponse?: string | null,
+    debugResponse?: ResponseSummary | null,
     upstreamKey: { hash: string | null; mask: string | null } = {
       hash: null,
       mask: null,
@@ -3457,6 +3458,7 @@ export class ForwardingEngine {
           // Guarded even with no sink configured: a later safety net must see
           // emitted=true and skip, not re-enqueue into a replaced sink.
           ctx.trace.emitted = true;
+          const capture = ctx.trace.captureContent;
           this.traceSink.enqueue(
             buildTraceSpans(ctx, {
               providerId: provider?.id ?? null,
@@ -3470,8 +3472,12 @@ export class ForwardingEngine {
               costUsd,
               error,
               latencyMs: Date.now() - ctx.trace.startedAtMs,
-              requestContent: ctx.debugRequest ?? null,
-              responseContent: debugResponse ?? null,
+              requestContent: capture
+                ? packForSink(ctx.debugRequest, TRACE_BUDGET)
+                : null,
+              responseContent: capture
+                ? packForSink(debugResponse, TRACE_BUDGET)
+                : null,
             }),
           );
         } catch (err) {
@@ -3500,8 +3506,12 @@ export class ForwardingEngine {
         path: ctx.clientPath,
         stream: ctx.isStream,
         error,
-        debugRequest: ctx.debug ? (ctx.debugRequest ?? null) : null,
-        debugResponse: ctx.debug ? (debugResponse ?? null) : null,
+        debugRequest: ctx.debug
+          ? packForSink(ctx.debugRequest, DEBUG_BUDGET)
+          : null,
+        debugResponse: ctx.debug
+          ? packForSink(debugResponse, DEBUG_BUDGET)
+          : null,
         costUsd,
       });
     } catch (err) {
@@ -3582,3 +3592,14 @@ export class ForwardingEngine {
 // Format conversion tables + thinking helpers live in formats/pipeline.ts;
 // pure response-path helpers (safeCaptureResponse, shortId, header filters,
 // sleep) live in ./engine-support/utils (imported above).
+
+// Serialize a distilled payload for one sink. Never throws: losing the capture
+// must not cost the request-log row or the trace itself.
+function packForSink(value: unknown, budget: ContentBudget): string | null {
+  if (value === null || value === undefined) return null;
+  try {
+    return serializeContent(value, budget);
+  } catch {
+    return null;
+  }
+}

@@ -1,6 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Logger } from "../logger";
-import { encodeSpans, randomHex, resolveTarget, type OtlpConfig } from "./otlp";
+import {
+  encodeBody,
+  randomHex,
+  resolveTarget,
+  spanObject,
+  type OtlpConfig,
+} from "./otlp";
 import type {
   SpanDraft,
   TraceSink,
@@ -10,15 +16,36 @@ import type {
 
 const MAX_QUEUED_SPANS = 2000;
 const MAX_FLUSH_SPANS = 100;
+// Collectors cap the export request size (Langfuse Cloud: 5MB) and so does any
+// proxy in front of them. Batch by bytes as well as spans, leaving room under
+// the cap for the envelope and for JSON escaping growth.
+const MAX_BATCH_BYTES = 3_500_000;
+// Floor for the batch budget after the collector rejects a body as too large.
+// Small enough to reach a single, smallest trace; a trace over the limit cannot
+// be split at all.
+const MIN_BATCH_BYTES = 1_000;
+// Content capture makes a queued trace megabytes, so the span cap alone would
+// allow a queue that cannot fit in memory.
+const MAX_QUEUED_BYTES = 64_000_000;
 const FLUSH_INTERVAL_MS = 5000;
 const BACKOFF_BASE_MS = 1000;
 const BACKOFF_MAX_MS = 30000;
 
+// One trace, encoded once: the JSON is reused for measuring and for the post, so
+// large content attributes are never serialized twice.
+interface QueuedTrace {
+  spans: SpanDraft[];
+  json: string;
+  bytes: number;
+}
+
 export class OtlpHttpSink implements TraceSink {
   // Each enqueue is one complete trace. Do not split it between posts or
   // evict its children separately from its root.
-  private queue: SpanDraft[][] = [];
+  private queue: QueuedTrace[] = [];
   private queuedSpans = 0;
+  private queuedBytes = 0;
+  private batchBytes = MAX_BATCH_BYTES;
   private sentSpans = 0;
   private failedFlushes = 0;
   private droppedSpans = 0;
@@ -47,8 +74,13 @@ export class OtlpHttpSink implements TraceSink {
         this.droppedSpans += spans.length;
         return;
       }
-      this.queue.push(spans);
+      const json = spans
+        .map((span) => JSON.stringify(spanObject(this.cfg, span)))
+        .join(",");
+      const bytes = Buffer.byteLength(json, "utf8") + 512;
+      this.queue.push({ spans, json, bytes });
       this.queuedSpans += spans.length;
+      this.queuedBytes += bytes;
       this.trimQueue();
     } catch {
       /* Export must not affect forwarding. */
@@ -57,12 +89,21 @@ export class OtlpHttpSink implements TraceSink {
 
   private trimQueue(): void {
     let excess = 0;
-    while (this.queuedSpans > MAX_QUEUED_SPANS) {
-      const count = this.queue[excess++].length;
-      this.queuedSpans -= count;
-      this.droppedSpans += count;
+    let dropped = 0;
+    while (
+      excess < this.queue.length &&
+      (this.queuedSpans > MAX_QUEUED_SPANS ||
+        this.queuedBytes > MAX_QUEUED_BYTES)
+    ) {
+      const trace = this.queue[excess++];
+      this.queuedSpans -= trace.spans.length;
+      this.queuedBytes -= trace.bytes;
+      dropped += trace.spans.length;
     }
-    if (excess) this.queue.splice(0, excess);
+    if (excess) {
+      this.droppedSpans += dropped;
+      this.queue.splice(0, excess);
+    }
   }
 
   async flush(timeoutMs?: number): Promise<void> {
@@ -126,18 +167,24 @@ export class OtlpHttpSink implements TraceSink {
 
   private async postBatch(timeoutMs: number): Promise<void> {
     let count = 0;
+    let bytes = 0;
     let groups = 0;
     for (const trace of this.queue) {
-      if (count + trace.length > MAX_FLUSH_SPANS) break;
-      count += trace.length;
+      if (count + trace.spans.length > MAX_FLUSH_SPANS) break;
+      // A trace is never split, so the first one always goes even if it alone
+      // exceeds the budget: the collector can still take it (or reject it).
+      if (groups > 0 && bytes + trace.bytes > this.batchBytes) break;
+      count += trace.spans.length;
+      bytes += trace.bytes;
       groups++;
     }
     const batch = this.queue.splice(0, groups);
     this.queuedSpans -= count;
+    this.queuedBytes -= bytes;
     let status: number | null = null;
     let message: string;
     try {
-      const res = await this.post(batch.flat(), timeoutMs);
+      const res = await this.post(batch, timeoutMs);
       status = res.status;
       if (res.ok) {
         const { rejected, detail } = await readExportResult(res, count);
@@ -155,6 +202,47 @@ export class OtlpHttpSink implements TraceSink {
       message = error instanceof Error ? error.message : String(error);
     }
     this.lastError = { at: new Date().toISOString(), status, message };
+    const smaller = Math.max(MIN_BATCH_BYTES, Math.floor(this.batchBytes / 4));
+    if (status === 413 && batch.length > 1 && smaller < this.batchBytes) {
+      // The collector or a proxy rejected the body size. A trace cannot be
+      // split, but the batch can: shrink the budget and retry instead of
+      // dropping whole traces. A size rejection is deterministic, so there is
+      // no backoff to honor - the next flush posts a smaller body.
+      this.batchBytes = smaller;
+      this.failedFlushes++;
+      this.consecutiveFailures = this.nextAttemptAt = 0;
+      if (!this.disposed) {
+        this.queue.unshift(...batch);
+        this.queuedSpans += count;
+        this.queuedBytes += bytes;
+        this.trimQueue();
+      }
+      this.logger.warn("trace_batch_too_large", {
+        status,
+        bytes,
+        spans: count,
+        nextBatchBytes: this.batchBytes,
+      });
+      return;
+    }
+    if (status === 413) {
+      // A single trace, or a batch already at the smallest budget, over the
+      // collector's limit: nothing left to split.
+      this.droppedSpans += count;
+      const at = new Date().toISOString();
+      this.lastError = {
+        at,
+        status,
+        message: `trace of ${bytes} bytes: ${message}`,
+      };
+      this.consecutiveFailures = this.nextAttemptAt = 0;
+      this.logger.warn("trace_payload_rejected", {
+        status,
+        bytes,
+        spans: count,
+      });
+      return;
+    }
     if (status === null || status === 429 || status >= 500) {
       this.failedFlushes++;
       this.nextAttemptAt =
@@ -166,6 +254,7 @@ export class OtlpHttpSink implements TraceSink {
       if (!this.disposed) {
         this.queue.unshift(...batch);
         this.queuedSpans += count;
+        this.queuedBytes += bytes;
         this.trimQueue();
       }
     } else {
@@ -180,13 +269,16 @@ export class OtlpHttpSink implements TraceSink {
     }
   }
 
-  private post(spans: SpanDraft[], timeoutMs: number): Promise<Response> {
+  private post(batch: QueuedTrace[], timeoutMs: number): Promise<Response> {
     const { url, headers } = resolveTarget(this.cfg);
     return this.fetchImpl(url, {
       method: "POST",
       headers,
       redirect: "manual",
-      body: JSON.stringify(encodeSpans(this.cfg, spans)),
+      body: encodeBody(
+        this.cfg,
+        batch.map((trace) => trace.json),
+      ),
       signal: AbortSignal.timeout(timeoutMs),
     });
   }
@@ -205,17 +297,22 @@ export class OtlpHttpSink implements TraceSink {
 
   async testTrace(): Promise<TraceTestResult> {
     try {
+      const span: SpanDraft = {
+        name: "gateway.test",
+        kind: "server",
+        traceId: randomHex(16),
+        spanId: randomHex(8),
+        startMs: Date.now(),
+        durationMs: 1,
+        status: { ok: true },
+        attributes: { "gateway.test": true },
+      };
       const res = await this.post(
         [
           {
-            name: "gateway.test",
-            kind: "server",
-            traceId: randomHex(16),
-            spanId: randomHex(8),
-            startMs: Date.now(),
-            durationMs: 1,
-            status: { ok: true },
-            attributes: { "gateway.test": true },
+            spans: [span],
+            json: JSON.stringify(spanObject(this.cfg, span)),
+            bytes: 0,
           },
         ],
         this.cfg.timeoutMs,
@@ -246,6 +343,7 @@ export class OtlpHttpSink implements TraceSink {
     this.disposed = true;
     this.queue = [];
     this.queuedSpans = 0;
+    this.queuedBytes = 0;
   }
 }
 
