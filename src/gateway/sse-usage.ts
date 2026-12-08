@@ -78,13 +78,84 @@ export function isTerminalEvent(obj: Record<string, unknown>): boolean {
   return false;
 }
 
+function isErrorEvent(obj: Record<string, unknown>): boolean {
+  return (
+    obj.type === "error" || obj.type === "response.failed" || obj.error != null
+  );
+}
+
+// Metadata, keepalives, empty deltas and final usage are not generated output.
+function hasOutput(obj: Record<string, unknown>): boolean {
+  const nonempty = (value: unknown): value is string =>
+    typeof value === "string" && value.length > 0;
+  const delta = obj.delta as Record<string, unknown> | undefined;
+  if (obj.type === "content_block_delta") {
+    return (
+      nonempty(delta?.text) ||
+      nonempty(delta?.thinking) ||
+      nonempty(delta?.partial_json)
+    );
+  }
+  if (obj.type === "content_block_start") {
+    const block = obj.content_block as Record<string, unknown> | undefined;
+    return (
+      nonempty(block?.text) ||
+      nonempty(block?.thinking) ||
+      (block?.type === "tool_use" && nonempty(block.name))
+    );
+  }
+  switch (obj.type) {
+    case "response.output_text.delta":
+    case "response.refusal.delta":
+    case "response.reasoning_text.delta":
+    case "response.reasoning_summary_text.delta":
+    case "response.function_call_arguments.delta":
+    case "response.custom_tool_call_input.delta":
+      return nonempty(obj.delta);
+    case "response.output_item.added": {
+      const item = obj.item as Record<string, unknown> | undefined;
+      return (
+        (item?.type === "function_call" || item?.type === "custom_tool_call") &&
+        nonempty(item.name)
+      );
+    }
+  }
+  return (
+    Array.isArray(obj.choices) &&
+    obj.choices.some((choice) => {
+      const d = choice?.delta;
+      if (
+        nonempty(choice?.text) ||
+        nonempty(d?.content) ||
+        nonempty(d?.refusal) ||
+        nonempty(d?.reasoning_content) ||
+        nonempty(d?.reasoning) ||
+        nonempty(d?.function_call?.name) ||
+        nonempty(d?.function_call?.arguments)
+      )
+        return true;
+      if (Array.isArray(d?.tool_calls)) {
+        for (const call of d.tool_calls) {
+          if (
+            nonempty(call?.function?.name) ||
+            nonempty(call?.function?.arguments)
+          )
+            return true;
+        }
+      }
+      return false;
+    })
+  );
+}
+
 // Minimal pass-through terminal detector for streams the gateway forwards
 // without converting (where no usage observer runs).
 export class SseTerminalDetector extends Transform {
   private rawTail: Buffer = Buffer.alloc(0);
   private terminal = false;
+  failed = false;
 
-  constructor() {
+  constructor(private onFirstOutput?: () => void) {
     super({ highWaterMark: 0 });
   }
 
@@ -95,13 +166,23 @@ export class SseTerminalDetector extends Transform {
   _transform(chunk: Buffer, _enc: BufferEncoding, cb: TransformCallback): void {
     try {
       this.rawTail = scanSseData(this.rawTail, chunk, (payload) => {
-        if (this.terminal) return;
+        if (this.failed && this.terminal && !this.onFirstOutput) return;
         if (payload === "[DONE]") {
           this.terminal = true;
           return;
         }
-        const parsed = JSON.parse(payload) as Record<string, unknown>;
+        let parsed: Record<string, unknown> | null;
+        try {
+          parsed = JSON.parse(payload);
+        } catch {
+          return;
+        }
         if (parsed && isTerminalEvent(parsed)) this.terminal = true;
+        if (parsed && isErrorEvent(parsed)) this.failed = true;
+        if (parsed && this.onFirstOutput && hasOutput(parsed)) {
+          this.onFirstOutput();
+          this.onFirstOutput = undefined;
+        }
       });
     } catch {
       /* detection must never disrupt the stream */
@@ -122,9 +203,11 @@ export class SseUsageObserver extends Transform {
   private seenCacheWrite: number | null = null;
   private fallbackChars = 0;
   private terminal = false;
+  failed = false;
 
   // --- optional debug capture (off unless enabled) ---
   private readonly capture: boolean;
+  private onFirstOutput?: () => void;
   private text = "";
   private textDropped = 0;
   private stopReason: unknown = undefined;
@@ -140,9 +223,10 @@ export class SseUsageObserver extends Transform {
     }
   >();
 
-  constructor(opts?: { capture?: boolean }) {
+  constructor(opts?: { capture?: boolean; onFirstOutput?: () => void }) {
     super({ highWaterMark: 0 });
     this.capture = opts?.capture ?? false;
+    this.onFirstOutput = opts?.onFirstOutput;
   }
 
   // Distilled response summary observed so far (text + tool calls + stop
@@ -220,12 +304,17 @@ export class SseUsageObserver extends Transform {
       }
       if (!obj || typeof obj !== "object") return;
       if (isTerminalEvent(obj as Record<string, unknown>)) this.terminal = true;
+      if (isErrorEvent(obj as Record<string, unknown>)) this.failed = true;
       this.absorb(obj as Record<string, unknown>);
     });
   }
 
   private absorb(obj: Record<string, unknown>): void {
     if (!obj || typeof obj !== "object") return;
+    if (this.onFirstOutput && hasOutput(obj)) {
+      this.onFirstOutput();
+      this.onFirstOutput = undefined;
+    }
     // Usage can live at a few nesting levels depending on the wire format.
     this.readUsage(obj.usage);
     this.readUsage((obj.message as Record<string, unknown> | undefined)?.usage);

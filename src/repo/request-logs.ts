@@ -60,6 +60,10 @@ interface LogRow {
   cached_tokens: number | null;
   cache_write_tokens: number | null;
   latency_ms: number | null;
+  ttft_ms: number | null;
+  trace_id: string | null;
+  outcome: string | null;
+  failed_over: number | null;
   client: string | null;
   path: string | null;
   stream: number;
@@ -93,6 +97,10 @@ function mapLog(r: LogRow): RequestLog {
     cachedTokens: r.cached_tokens,
     cacheWriteTokens: r.cache_write_tokens,
     latencyMs: r.latency_ms,
+    ttftMs: r.ttft_ms,
+    traceId: r.trace_id,
+    outcome: r.outcome,
+    failedOver: r.failed_over === null ? null : Boolean(r.failed_over),
     client: r.client,
     path: r.path,
     stream: !!r.stream,
@@ -132,6 +140,10 @@ export interface InsertLogInput {
   cachedTokens: number | null;
   cacheWriteTokens?: number | null;
   latencyMs: number | null;
+  ttftMs?: number | null;
+  traceId?: string | null;
+  outcome?: string;
+  failedOver?: boolean;
   client: string | null;
   path: string | null;
   stream: boolean;
@@ -150,10 +162,12 @@ export function insertRequestLog(db: DB, input: InsertLogInput): void {
       (ts, api_key_id, api_key_name, user_id, model, provider_id, provider_name,
        upstream_model, upstream_key_hash, upstream_key_mask, status, input_tokens,
        output_tokens, cached_tokens, cache_write_tokens, latency_ms, client, path, stream, error,
+       ttft_ms, trace_id, outcome, failed_over,
        debug_request, debug_response, cost_usd)
     VALUES (@ts, @api_key_id, @api_key_name, @user_id, @model, @provider_id, @provider_name,
       @upstream_model, @upstream_key_hash, @upstream_key_mask, @status, @input_tokens,
       @output_tokens, @cached_tokens, @cache_write_tokens, @latency_ms, @client, @path, @stream, @error,
+      @ttft_ms, @trace_id, @outcome, @failed_over,
       @debug_request, @debug_response, @cost_usd)`,
   ).run({
     ts: new Date().toISOString(),
@@ -172,6 +186,10 @@ export function insertRequestLog(db: DB, input: InsertLogInput): void {
     cached_tokens: input.cachedTokens,
     cache_write_tokens: input.cacheWriteTokens ?? null,
     latency_ms: input.latencyMs,
+    ttft_ms: input.ttftMs ?? null,
+    trace_id: input.traceId ?? null,
+    outcome: input.outcome ?? null,
+    failed_over: input.failedOver == null ? null : Number(input.failedOver),
     client: input.client,
     path: input.path,
     stream: input.stream ? 1 : 0,
@@ -240,6 +258,7 @@ export function listRequestLogs(db: DB, opts: ListOpts = {}): RequestLog[] {
               rl.provider_id, rl.provider_name, rl.upstream_model,
               rl.upstream_key_mask, rl.status, rl.input_tokens, rl.output_tokens,
               rl.cached_tokens, rl.cache_write_tokens, rl.latency_ms,
+              rl.ttft_ms, rl.trace_id, rl.outcome, rl.failed_over,
               rl.client, rl.path, rl.stream, rl.error,
               (rl.debug_request IS NOT NULL) AS debug_request,
               (rl.debug_response IS NOT NULL) AS debug_response,
@@ -253,6 +272,40 @@ export function listRequestLogs(db: DB, opts: ListOpts = {}): RequestLog[] {
     )
     .all(params) as LogRow[];
   return rows.map(mapLog);
+}
+
+/** Nearest-rank p95 over completed requests (failures and cancels would skew
+ *  latency), independent of trace sampling. */
+export function requestMetrics(db: DB, since: string) {
+  return db
+    .prepare(
+      `
+    WITH ranked AS (
+      SELECT provider_id, model, outcome, failed_over,
+        CASE WHEN outcome = 'completed' THEN latency_ms END AS latency_ms,
+        CASE WHEN outcome = 'completed' THEN ttft_ms END AS ttft_ms,
+        ROW_NUMBER() OVER (group_key ORDER BY latency_ms NULLS LAST) AS latency_rank,
+        ROW_NUMBER() OVER (group_key ORDER BY ttft_ms NULLS LAST) AS ttft_rank,
+        COUNT(latency_ms) OVER group_key AS latency_count,
+        COUNT(ttft_ms) OVER group_key AS ttft_count
+      FROM request_logs
+      WHERE ts >= @since AND outcome IS NOT NULL
+      WINDOW group_key AS (PARTITION BY provider_id, model)
+    )
+    SELECT provider_id AS providerId, model,
+      COUNT(*) AS requests,
+      MAX(latency_count) AS latencySamples, MAX(ttft_count) AS ttftSamples,
+      MAX(CASE WHEN latency_rank = (95 * latency_count + 99) / 100 THEN latency_ms END) AS p95LatencyMs,
+      MAX(CASE WHEN ttft_rank = (95 * ttft_count + 99) / 100 THEN ttft_ms END) AS p95TtftMs,
+      SUM(outcome = 'upstream_timeout') AS timeouts,
+      SUM(failed_over = 1) AS failovers,
+      SUM(outcome = 'completed' AND failed_over = 1) AS recoveredByFailover,
+      AVG(outcome = 'upstream_timeout') AS timeoutRate,
+      AVG(failed_over = 1) AS failoverRate
+    FROM ranked GROUP BY provider_id, model ORDER BY requests DESC, provider_id, model
+  `,
+    )
+    .all({ since });
 }
 
 export function pruneOldLogs(db: DB, retentionDays: number): number {

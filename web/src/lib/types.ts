@@ -632,6 +632,10 @@ export interface RequestLog {
   /** Prompt tokens spent writing the cache (absent/null in older payloads). */
   cacheWriteTokens?: number | null;
   latencyMs: number | null;
+  ttftMs: number | null;
+  traceId: string | null;
+  outcome: string | null;
+  failedOver: boolean | null;
   client: string | null;
   path: string | null;
   stream: boolean;

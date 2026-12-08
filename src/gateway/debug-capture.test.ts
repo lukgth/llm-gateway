@@ -71,6 +71,26 @@ test("an oversized trace payload shortens strings but never drops messages", () 
   }
 });
 
+test("trace capture preserves long tool descriptions when chat history exceeds the budget", () => {
+  const description = "Retrieve custom metrics " + "details ".repeat(1_400);
+  const messages = Array.from({ length: 500 }, () => ({
+    role: "user",
+    content: "x".repeat(3_000),
+  }));
+  const out = serializeContent(
+    distillRequest({
+      messages,
+      tools: [{ type: "function", function: { name: "metrics", description } }],
+    }),
+    TRACE_BUDGET,
+  );
+  const parsed = JSON.parse(out);
+  assert.ok(Buffer.byteLength(out) <= TRACE_BUDGET.maxBlob);
+  assert.equal(parsed.tools[0].description, description);
+  assert.equal(parsed.messages.length, messages.length);
+  assert.match(parsed.messages[0].content, /…\[\+\d+ chars\]$/);
+});
+
 test("binary attachments are omitted instead of eating the budget", () => {
   const out = serializeContent(
     distillRequest({

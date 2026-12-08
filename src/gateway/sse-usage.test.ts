@@ -58,6 +58,45 @@ test("a chunk split mid-line is buffered correctly across _transform calls", () 
   assert.equal(usage.output, 3);
 });
 
+test("first output skips role, lifecycle, signatures, empty deltas and usage", () => {
+  for (const output of [
+    { choices: [{ delta: { content: " " } }] },
+    { choices: [{ delta: { reasoning_content: "thinking" } }] },
+    {
+      choices: [{ delta: { tool_calls: [{ function: { name: "search" } }] } }],
+    },
+    { type: "content_block_delta", delta: { thinking: "thinking" } },
+    {
+      type: "content_block_start",
+      content_block: { type: "tool_use", name: "search" },
+    },
+    { type: "response.function_call_arguments.delta", delta: "{" },
+  ]) {
+    let firstOutput = 0;
+    const o = new SseUsageObserver({
+      onFirstOutput: () => {
+        firstOutput++;
+      },
+    });
+    o.on("data", () => {});
+    for (const frame of [
+      ": ping\n\n",
+      sseLine({ choices: [{ delta: { role: "assistant", content: "" } }] }),
+      sseLine({ type: "content_block_delta", delta: { signature: "abc" } }),
+      sseLine({ type: "response.created", response: {} }),
+      sseLine({ usage: { output_tokens: 2 } }),
+    ])
+      o.write(Buffer.from(frame));
+    const frame = sseLine(output);
+    o.write(Buffer.from(frame.slice(0, -2)));
+    assert.equal(firstOutput, 0);
+    o.write(Buffer.from(frame.slice(-2)));
+    assert.equal(firstOutput, 1);
+    o.end(Buffer.from(frame + "data: [DONE]\n\n"));
+    assert.equal(firstOutput, 1);
+  }
+});
+
 // --- usage: three nesting shapes ----------------------------------------------
 
 test("reads top-level .usage (OpenAI Chat final chunk)", () => {

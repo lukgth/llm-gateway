@@ -229,3 +229,103 @@ test("Langfuse carries captured content once, generic keeps the neutral copy", (
   assert.equal(genericKeys.includes("langfuse.observation.input"), false);
   assert.equal(generic.split("y".repeat(100)).length - 1, 40);
 });
+
+test("Langfuse generation carries exclusive usage buckets, cost split and parameters", () => {
+  const span: SpanDraft = {
+    traceId: randomHex(16),
+    spanId: randomHex(8),
+    kind: "server",
+    name: "alias",
+    startMs: 1780000000000,
+    durationMs: 900,
+    attributes: {
+      "gen_ai.request.model": "m",
+      "gen_ai.response.model": "m-2026",
+      "gen_ai.usage.input_tokens": 1000,
+      "gen_ai.usage.output_tokens": 50,
+      "gen_ai.usage.cache_read.input_tokens": 600,
+      "gen_ai.usage.cache_creation.input_tokens": 100,
+      "gen_ai.request.temperature": 0.2,
+      "gen_ai.request.stream": true,
+      "gateway.reasoning_effort": "high",
+      "gateway.cost_usd": 0.5,
+      "gateway.cost.input_usd": 0.3,
+      "gateway.cost.output_usd": 0.1,
+      "gateway.cost.cache_read_usd": 0.06,
+      "gateway.cost.cache_write_usd": 0.04,
+      "gateway.ttft_ms": 120,
+      "gateway.model_alias": "alias",
+      "gateway.client": "omp",
+    },
+    status: { ok: true },
+  };
+  const attrs = Object.fromEntries(
+    spanObject(cfg, span).attributes.map(({ key, value }) => [
+      key,
+      Object.values(value)[0],
+    ]),
+  );
+  assert.deepEqual(
+    JSON.parse(attrs["langfuse.observation.usage_details"] as string),
+    {
+      input: 300,
+      output: 50,
+      cache_read_input_tokens: 600,
+      cache_creation_input_tokens: 100,
+      total: 1050,
+    },
+  );
+  assert.deepEqual(
+    JSON.parse(attrs["langfuse.observation.cost_details"] as string),
+    {
+      input: 0.3,
+      output: 0.1,
+      cache_read_input_tokens: 0.06,
+      cache_creation_input_tokens: 0.04,
+      total: 0.5,
+    },
+  );
+  assert.deepEqual(
+    JSON.parse(attrs["langfuse.observation.model.parameters"] as string),
+    { temperature: 0.2, reasoning_effort: "high" },
+  );
+  assert.equal(attrs["langfuse.observation.model.name"], "m-2026");
+  assert.equal(attrs["langfuse.environment"], cfg.environment);
+  assert.equal(
+    attrs["langfuse.observation.completion_start_time"],
+    new Date(1780000000120).toISOString(),
+  );
+});
+
+test("Langfuse trace-level attributes are written on attempt spans too", () => {
+  const span: SpanDraft = {
+    traceId: randomHex(16),
+    spanId: randomHex(8),
+    parentSpanId: randomHex(8),
+    kind: "client",
+    name: "p/m",
+    startMs: 1780000000000,
+    durationMs: 5,
+    attributes: {
+      "gateway.user_id": "u1",
+      "gateway.model_alias": "alias",
+      "gateway.client": "omp",
+      "session.id": "s1",
+      "error.type": "client_cancelled",
+    },
+    status: { ok: false, message: "HTTP 499" },
+  };
+  const attrs = Object.fromEntries(
+    spanObject(cfg, span).attributes.map(({ key, value }) => [
+      key,
+      Object.values(value)[0],
+    ]),
+  );
+  assert.equal(attrs["langfuse.user.id"], "u1");
+  assert.equal(attrs["langfuse.session.id"], "s1");
+  assert.equal(attrs["langfuse.trace.name"], "alias");
+  assert.equal(attrs["langfuse.observation.type"], "span");
+  assert.equal(attrs["langfuse.observation.level"], "WARNING");
+  assert.equal(attrs["langfuse.observation.status_message"], "HTTP 499");
+  assert.equal(attrs["langfuse.observation.model.name"], undefined);
+});

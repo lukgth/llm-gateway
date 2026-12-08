@@ -142,11 +142,9 @@ export function registerSettingsRoutes(ctx: RouteCtx, auth: AdminAuth): void {
     }
     if (body.otelBackend !== undefined) {
       if (body.otelBackend !== "langfuse" && body.otelBackend !== "generic") {
-        return res
-          .status(400)
-          .json({
-            error: { message: "otelBackend must be langfuse or generic" },
-          });
+        return res.status(400).json({
+          error: { message: "otelBackend must be langfuse or generic" },
+        });
       }
       patch.otelBackend = body.otelBackend;
     }
@@ -157,11 +155,9 @@ export function registerSettingsRoutes(ctx: RouteCtx, auth: AdminAuth): void {
       const value = body[key];
       if (value === undefined) continue;
       if (!Number.isFinite(value) || value < min || value > max) {
-        return res
-          .status(400)
-          .json({
-            error: { message: `${key} must be between ${min} and ${max}` },
-          });
+        return res.status(400).json({
+          error: { message: `${key} must be between ${min} and ${max}` },
+        });
       }
       patch[key] = value;
     }
@@ -172,11 +168,9 @@ export function registerSettingsRoutes(ctx: RouteCtx, auth: AdminAuth): void {
           const { protocol } = new URL(endpoint);
           if (protocol !== "http:" && protocol !== "https:") throw new Error();
         } catch {
-          return res
-            .status(400)
-            .json({
-              error: { message: "otelEndpoint must be an http(s) URL" },
-            });
+          return res.status(400).json({
+            error: { message: "otelEndpoint must be an http(s) URL" },
+          });
         }
       }
       // Otherwise the periodic flush would retry "OTLP endpoint is empty"
@@ -187,13 +181,11 @@ export function registerSettingsRoutes(ctx: RouteCtx, auth: AdminAuth): void {
           ? body.otelEnabled === true
           : getSettings(db).otelEnabled === true;
       if (effective && !endpoint) {
-        return res
-          .status(400)
-          .json({
-            error: {
-              message: "otelEndpoint is required when trace export is enabled",
-            },
-          });
+        return res.status(400).json({
+          error: {
+            message: "otelEndpoint is required when trace export is enabled",
+          },
+        });
       }
       patch.otelEndpoint = endpoint;
     }
@@ -201,13 +193,11 @@ export function registerSettingsRoutes(ctx: RouteCtx, auth: AdminAuth): void {
       body.otelEnabled === true &&
       (patch.otelEndpoint ?? getSettings(db).otelEndpoint ?? "").trim() === ""
     ) {
-      return res
-        .status(400)
-        .json({
-          error: {
-            message: "otelEndpoint is required when trace export is enabled",
-          },
-        });
+      return res.status(400).json({
+        error: {
+          message: "otelEndpoint is required when trace export is enabled",
+        },
+      });
     }
     saveSettings(db, patch);
     router.reload();

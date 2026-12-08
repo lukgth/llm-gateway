@@ -247,12 +247,13 @@ const LogRow = memo(function LogRow({
   const [open, setOpen] = useState(false);
   const [detail, setDetail] = useState<RequestLogDetail | null>(null);
   const [loading, setLoading] = useState(false);
+  const expandable = l.hasDebug || Boolean(l.traceId);
 
   const toggle = () => {
-    if (!l.hasDebug) return;
+    if (!expandable) return;
     const next = !open;
     setOpen(next);
-    if (next && detail === null && !loading) {
+    if (l.hasDebug && next && detail === null && !loading) {
       setLoading(true);
       api
         .requestLogDetail(l.id)
@@ -264,10 +265,10 @@ const LogRow = memo(function LogRow({
 
   return (
     <>
-      <TableRow className={cn(l.hasDebug && "cursor-pointer")} onClick={toggle}>
+      <TableRow className={cn(expandable && "cursor-pointer")} onClick={toggle}>
         <TableCell className="text-left whitespace-nowrap text-muted-foreground text-xs">
           <span className="flex items-center">
-            {l.hasDebug ? (
+            {expandable ? (
               <ChevronRight
                 className={cn(
                   "h-3 w-3 shrink-0 text-muted-foreground transition-transform",
@@ -385,31 +386,56 @@ const LogRow = memo(function LogRow({
         </TableCell>
         <TableCell className="text-right tabular-nums text-muted-foreground">
           {fmtLatency(l.latencyMs)}
+          {l.ttftMs != null && (
+            <span className="block text-xs">TTFT {fmtLatency(l.ttftMs)}</span>
+          )}
         </TableCell>
         <TableCell
           className="truncate text-amber-500 dark:text-amber-400"
           title={l.error ?? undefined}
         >
           {l.error ?? ""}
+          {((l.outcome &&
+            l.outcome !== "completed" &&
+            l.outcome !== "rate_limited") ||
+            l.failedOver) && (
+            <span className="block text-xs text-muted-foreground">
+              {[
+                l.outcome !== "completed" && l.outcome !== "rate_limited"
+                  ? l.outcome?.replaceAll("_", " ")
+                  : null,
+                l.failedOver ? "failover" : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+          )}
         </TableCell>
       </TableRow>
       {open && (
         <TableRow className="hover:bg-transparent">
           <TableCell colSpan={11} className="bg-muted/30 p-0">
-            <div className="grid gap-3 p-3 md:grid-cols-2">
-              <DebugPanel
-                title="Request"
-                subtitle="what the client sent the model"
-                json={detail?.request}
-                loading={loading}
-              />
-              <DebugPanel
-                title="Response"
-                subtitle="text, tool calls & stop reason"
-                json={detail?.response}
-                loading={loading}
-              />
-            </div>
+            {l.traceId && (
+              <div className="px-3 py-2 text-xs">
+                Trace ID <code className="ml-2 select-all">{l.traceId}</code>
+              </div>
+            )}
+            {l.hasDebug && (
+              <div className="grid gap-3 p-3 md:grid-cols-2">
+                <DebugPanel
+                  title="Request"
+                  subtitle="what the client sent the model"
+                  json={detail?.request}
+                  loading={loading}
+                />
+                <DebugPanel
+                  title="Response"
+                  subtitle="text, tool calls & stop reason"
+                  json={detail?.response}
+                  loading={loading}
+                />
+              </div>
+            )}
           </TableCell>
         </TableRow>
       )}

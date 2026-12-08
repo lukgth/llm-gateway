@@ -24,12 +24,17 @@ export interface AttemptTrace {
   error: string | null;
   startedAtMs: number;
   durationMs: number;
+  dispatchMs?: number;
+  headersMs?: number;
+  ttftMs?: number;
+  failureKind?: string;
 }
 
 export interface TraceContext {
   traceId: string;
   spanId: string;
   startedAtMs: number;
+  firstOutputAtMs?: number;
   captureContent: boolean;
   attempts: AttemptTrace[];
   attemptsTruncated: number;

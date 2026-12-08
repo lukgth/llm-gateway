@@ -13,6 +13,7 @@ import {
   listRequestLogs,
   clearRequestLogs,
   getRequestLogDetail,
+  requestMetrics,
 } from "../../repo/request-logs";
 import { vacuumFreePages } from "../../db";
 import { clearAllUnifiedUsage } from "../../repo/provider-key-usage";
@@ -50,6 +51,37 @@ export function registerUsageRoutes(ctx: RouteCtx): void {
       rows: modelResolution(db, String(req.params.model)),
     }),
   );
+
+  r.get("/observability", requireAdmin, (req, res) => {
+    const minutes =
+      req.query.minutes === undefined ? 60 : Number(req.query.minutes);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+      return res.status(400).json({
+        error: { message: "minutes must be an integer from 1 to 1440" },
+      });
+    }
+    const since = new Date(Date.now() - minutes * 60_000).toISOString();
+    const {
+      enabled,
+      queuedSpans,
+      sentSpans,
+      failedFlushes,
+      droppedSpans,
+      lastSuccessAt,
+    } = router.tracingStatus;
+    res.json({
+      since,
+      rows: requestMetrics(db, since),
+      exporter: {
+        enabled,
+        queuedSpans,
+        sentSpans,
+        failedFlushes,
+        droppedSpans,
+        lastSuccessAt,
+      },
+    });
+  });
 
   // --- request logs ---
   r.get("/request-logs", requireAdmin, (req, res) => {

@@ -106,6 +106,18 @@ Some topics also auto-refresh on a timer regardless of mutations
 `request-logs` every 10s, `usage`/`usage:breakdown` every 20s. Topics not
 listed there only push when a mutating REST route calls `broadcast()`.
 
+The `request-logs` topic includes `outcome` separately from HTTP `status`.
+For example, a provider stream can fail after the gateway sends HTTP 200.
+`ttftMs` is the time to the first generated output on an observed stream.
+`traceId` is present on sampled requests, even without a debug payload.
+
+For aggregates independent of trace sampling, use the admin REST endpoint
+`GET /api/observability?minutes=60`. It accepts a window of 1 to 1440 minutes.
+It groups recorded requests by model and the provider on the request log.
+It reports p95 latency and TTFT, timeout and failover rates, and exporter health.
+Rows without a recorded outcome are excluded. Rows without TTFT still count
+toward request totals, but not toward the TTFT percentile.
+
 **Unsubscribe:**
 
 ```json

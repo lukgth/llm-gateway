@@ -1628,13 +1628,14 @@ async function streamThenHangUp(opts: {
   clientPath: string;
   isStream: boolean;
   body: Record<string, unknown>;
-  hangUpOn: string[];
+  hangUpOn?: string[];
+  sample?: boolean;
 }): Promise<{ log: RequestLog | undefined; spans: SpanDraft[]; text: string }> {
   const server = http.createServer((req, res) => {
     req.resume();
     res.writeHead(200, { "content-type": "text/event-stream" });
     for (const frame of opts.frames) res.write(frame);
-    // no end(): the upstream response stays open
+    if (!opts.hangUpOn) res.end();
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as AddressInfo).port;
@@ -1678,7 +1679,7 @@ async function streamThenHangUp(opts: {
 
     const hungUp = deferred<void>();
     const { res, state } = streamRes((text) => {
-      if (opts.hangUpOn.some((marker) => text.includes(marker)))
+      if (opts.hangUpOn?.some((marker) => text.includes(marker)))
         hungUp.resolve();
     });
     await engine.forward(
@@ -1687,13 +1688,17 @@ async function streamThenHangUp(opts: {
       {
         ...ctxFor(getModel(db, created.id)!, opts.body, opts.clientPath),
         isStream: opts.isStream,
-        trace: createTraceContext(true),
+        trace: opts.sample === false ? undefined : createTraceContext(true),
         capture: true,
       },
     );
-    await hungUp.promise;
-    res.destroy(); // the client's socket goes away mid-pipeline
-    await settled.promise;
+    if (opts.hangUpOn) {
+      await hungUp.promise;
+      res.destroy();
+    } else if (opts.sample === false && !res.writableFinished) {
+      await new Promise<void>((resolve) => res.once("finish", resolve));
+    }
+    if (opts.sample !== false) await settled.promise;
     return { log: listRequestLogs(db)[0], spans, text: state.text };
   } finally {
     closeDatabase(db);
@@ -1726,12 +1731,24 @@ test("streaming: a client hang-up after the terminal event is not an upstream er
   assert.equal(log?.error, null);
   assert.equal(log?.outputTokens, 2);
   const attempt = spans.find((s) => s.kind === "client")!;
+  const generation = spans.find((s) => s.kind === "server")!;
+  assert.equal(log?.traceId, generation.traceId);
+  assert.equal(log?.ttftMs, generation.attributes["gateway.ttft_ms"]);
+  assert.equal(log?.outcome, "completed");
+  assert.equal(generation.attributes["gateway.failed_over"], false);
+  assert.ok(
+    Number(attempt.attributes["gateway.time_to_headers_ms"]) <=
+      Number(attempt.attributes["gateway.ttft_ms"]),
+  );
+  assert.ok(
+    Number(attempt.attributes["gateway.ttft_ms"]) <= attempt.durationMs,
+  );
   assert.equal(attempt.attributes["gateway.outcome"], "ok");
   assert.equal(attempt.status.ok, true);
   assert.equal(attempt.attributes["error.message"], undefined);
 });
 
-test("streaming: a client hang-up MID-stream is still an upstream error", async () => {
+test("streaming: a mid-stream disconnect is a cancellation even after HTTP 200", async () => {
   // No finish_reason/[DONE]: the answer was incomplete when the client left.
   const { log, spans } = await streamThenHangUp({
     frames: ['data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'],
@@ -1746,9 +1763,40 @@ test("streaming: a client hang-up MID-stream is still an upstream error", async 
   });
   assert.equal(log?.status, 200);
   assert.equal(log?.error, "client disconnected");
+  assert.equal(log?.outcome, "client_cancelled");
+  const generation = spans.find((s) => s.kind === "server")!;
+  assert.equal(generation.status.ok, false);
+  assert.equal(generation.attributes["gateway.outcome"], "client_cancelled");
   const attempt = spans.find((s) => s.kind === "client")!;
   assert.equal(attempt.attributes["gateway.outcome"], "error");
   assert.equal(attempt.attributes["error.message"], "client disconnected");
+});
+
+test("streaming: provider error frames fail even with a clean HTTP 200 EOF and no trace", async () => {
+  const { log, spans } = await streamThenHangUp({
+    frames: [
+      CHAT_TERMINAL_FRAMES[0],
+      'data: {"error":{"message":"failed"}}\n\n',
+      "data: [DONE]\n\n",
+    ],
+    clientPath: "/v1/chat/completions",
+    isStream: true,
+    sample: false,
+    body: {
+      model: "test-model",
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    },
+  });
+  assert.equal(spans.length, 0);
+  assert.equal(log?.traceId, null);
+  assert.equal(log?.status, 200);
+  assert.equal(log?.outcome, "upstream_error");
+  assert.ok(
+    log.ttftMs !== null &&
+      log.latencyMs !== null &&
+      log.ttftMs <= log.latencyMs,
+  );
 });
 
 test("pipeThrough SSE: a client hang-up after the terminal event is not an upstream error", async () => {

@@ -62,27 +62,43 @@ function attrValue(v: AttrValue) {
   return { arrayValue: { values: v.map((stringValue) => ({ stringValue })) } };
 }
 
-function attrsFor(cfg: OtlpConfig, span: SpanDraft): Attrs {
-  const a = span.attributes;
-  if (cfg.backend === "generic") return a;
-  if (span.kind === "client")
-    return { ...a, "langfuse.observation.type": "span" };
-  const status = Number(a["http.response.status_code"]);
-  const attrs: Attrs = {
-    ...a,
-    "langfuse.observation.type": "generation",
-    "langfuse.trace.name": span.name,
-    "langfuse.trace.tags": [
-      a["gateway.client"],
-      a["gen_ai.request.stream"] ? "stream" : "buffered",
-    ].filter((tag): tag is string => typeof tag === "string"),
-    "langfuse.observation.level":
-      status === 429
-        ? "WARNING"
-        : !span.status.ok && status >= 400
-          ? "ERROR"
-          : "DEFAULT",
-  };
+const TRACE_METADATA_KEYS = [
+  "api_key_id",
+  "api_key_name",
+  "user_id",
+  "key_owner",
+  "model_alias",
+  "client",
+];
+const ROOT_METADATA_KEYS = [
+  "latency_ms",
+  "ttft_ms",
+  "outcome",
+  "failed_over",
+  "cost_usd",
+];
+
+// Attribute keys that are not model invocation settings.
+const NOT_MODEL_PARAMS = new Set([
+  "gen_ai.request.model",
+  "gen_ai.request.stream",
+]);
+
+/** Langfuse treats these as trace properties, and filters per observation, so
+ *  they are written on every span of the trace. */
+function traceLevelAttrs(cfg: OtlpConfig, a: Attrs): Attrs {
+  const attrs: Attrs = { "langfuse.environment": cfg.environment };
+  const alias = a["gateway.model_alias"];
+  if (typeof alias === "string") attrs["langfuse.trace.name"] = alias;
+  attrs["langfuse.trace.tags"] = [
+    a["gateway.client"],
+    a["gen_ai.request.stream"] ? "stream" : "buffered",
+    alias,
+    a["gateway.api_key_name"],
+  ].filter(
+    (tag, i, all): tag is string =>
+      typeof tag === "string" && tag !== "" && all.indexOf(tag) === i,
+  );
   // Langfuse groups traces and cost by user: attribute the human behind the
   // key, not the key/client name (already carried by tags and metadata).
   const user =
@@ -93,10 +109,95 @@ function attrsFor(cfg: OtlpConfig, span: SpanDraft): Attrs {
   if (user !== undefined) attrs["langfuse.user.id"] = user;
   if (a["session.id"] !== undefined)
     attrs["langfuse.session.id"] = a["session.id"];
-  if (a["gateway.cost_usd"] !== undefined) {
-    attrs["langfuse.observation.cost_details"] = JSON.stringify({
-      total: a["gateway.cost_usd"],
-    });
+  for (const key of TRACE_METADATA_KEYS) {
+    const value = a[`gateway.${key}`];
+    if (value !== undefined) attrs[`langfuse.trace.metadata.${key}`] = value;
+  }
+  return attrs;
+}
+
+function levelFor(span: SpanDraft): string {
+  const kind = span.attributes["error.type"];
+  const status = Number(span.attributes["http.response.status_code"]);
+  if (status === 429 || kind === "rate_limited" || kind === "client_cancelled")
+    return "WARNING";
+  return span.status.ok ? "DEFAULT" : "ERROR";
+}
+
+/** Usage buckets are exclusive in Langfuse: input excludes cache reads/writes. */
+function usageDetails(a: Attrs): Record<string, number> | undefined {
+  const input = a["gen_ai.usage.input_tokens"];
+  if (typeof input !== "number") return undefined;
+  const read = Number(a["gen_ai.usage.cache_read.input_tokens"] ?? 0);
+  const write = Number(a["gen_ai.usage.cache_creation.input_tokens"] ?? 0);
+  const output = Number(a["gen_ai.usage.output_tokens"] ?? 0);
+  const uncached = Math.max(0, input - read - write);
+  const details: Record<string, number> = { input: uncached, output };
+  if (read) details.cache_read_input_tokens = read;
+  if (write) details.cache_creation_input_tokens = write;
+  details.total = uncached + output + read + write;
+  return details;
+}
+
+function costDetails(a: Attrs): Record<string, number> | undefined {
+  const total = a["gateway.cost_usd"];
+  if (typeof total !== "number") return undefined;
+  const parts: Record<string, unknown> = {
+    input: a["gateway.cost.input_usd"],
+    output: a["gateway.cost.output_usd"],
+    cache_read_input_tokens: a["gateway.cost.cache_read_usd"],
+    cache_creation_input_tokens: a["gateway.cost.cache_write_usd"],
+  };
+  const details: Record<string, number> = {};
+  for (const [key, value] of Object.entries(parts)) {
+    if (typeof value === "number" && (value !== 0 || key === "input"))
+      details[key] = value;
+  }
+  details.total = total;
+  return details;
+}
+
+function modelParameters(a: Attrs): Record<string, unknown> | undefined {
+  const params: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(a)) {
+    if (key.startsWith("gen_ai.request.") && !NOT_MODEL_PARAMS.has(key))
+      params[key.slice("gen_ai.request.".length)] = value;
+  }
+  const effort = a["gateway.reasoning_effort"];
+  if (effort !== undefined) params.reasoning_effort = effort;
+  return Object.keys(params).length ? params : undefined;
+}
+
+function attrsFor(cfg: OtlpConfig, span: SpanDraft): Attrs {
+  const a = span.attributes;
+  if (cfg.backend === "generic") return a;
+  const attrs: Attrs = {
+    ...a,
+    ...traceLevelAttrs(cfg, a),
+    "langfuse.observation.level": levelFor(span),
+  };
+  if (span.status.message)
+    attrs["langfuse.observation.status_message"] = span.status.message;
+  if (span.kind === "client") {
+    attrs["langfuse.observation.type"] = "span";
+    return attrs;
+  }
+  attrs["langfuse.observation.type"] = "generation";
+  const model = a["gen_ai.response.model"] ?? a["gen_ai.request.model"];
+  if (model !== undefined) attrs["langfuse.observation.model.name"] = model;
+  const params = modelParameters(a);
+  if (params)
+    attrs["langfuse.observation.model.parameters"] = JSON.stringify(params);
+  const usage = usageDetails(a);
+  if (usage)
+    attrs["langfuse.observation.usage_details"] = JSON.stringify(usage);
+  const cost = costDetails(a);
+  if (cost) attrs["langfuse.observation.cost_details"] = JSON.stringify(cost);
+  const ttftMs = a["gateway.ttft_ms"];
+  if (typeof ttftMs === "number") {
+    attrs["langfuse.observation.completion_start_time"] = new Date(
+      span.startMs + ttftMs,
+    ).toISOString();
   }
   if (a["gateway.request_content"] !== undefined)
     attrs["langfuse.observation.input"] = a["gateway.request_content"];
@@ -107,16 +208,7 @@ function attrsFor(cfg: OtlpConfig, span: SpanDraft): Attrs {
   // payload on the wire twice, halving what fits in one export request.
   delete attrs["gateway.request_content"];
   delete attrs["gateway.response_content"];
-  for (const key of [
-    "api_key_id",
-    "api_key_name",
-    "user_id",
-    "key_owner",
-    "model_alias",
-    "client",
-    "latency_ms",
-    "cost_usd",
-  ]) {
+  for (const key of ROOT_METADATA_KEYS) {
     const value = a[`gateway.${key}`];
     if (value !== undefined) attrs[`langfuse.trace.metadata.${key}`] = value;
   }

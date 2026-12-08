@@ -20,6 +20,22 @@ import type {
 // The three wire formats the gateway understands.
 export type Fmt = "chat" | "messages" | "responses";
 
+export type RequestOutcome =
+  | "completed"
+  | "client_cancelled"
+  | "upstream_timeout"
+  | "upstream_error"
+  | "client_error"
+  | "rate_limited"
+  | "gateway_error";
+
+export interface AttemptTiming {
+  startedAtMs: number;
+  dispatchedAtMs?: number;
+  headersAtMs?: number;
+  firstOutputAtMs?: number;
+}
+
 // One resolved hop in a model's fallback chain: the provider to try, the
 // upstream model id, its endpoint, plus the effective per-hop context window
 // (link override ?? imported-model base) and the imported model's transforms.
@@ -81,6 +97,13 @@ export interface ForwardContext {
   debug: boolean;
   /** Present only for sampled requests. */
   trace?: TraceContext;
+  observation?: {
+    firstOutputAtMs?: number;
+    lastOutcome?: RequestOutcome;
+    failedOver: boolean;
+    /** Set once a request-log row was written, so crash handlers don't add a second. */
+    logged?: boolean;
+  };
   /** Distill payloads for traces or debug logs; only debug permits DB storage. */
   capture?: boolean;
   /** Short correlation id for this request, set only when debug logging is on.
@@ -106,6 +129,7 @@ export interface AttemptResult {
   /** True when a streaming attempt will settle usage + log itself once its
    *  pipeline ends; the caller must not settle/log again. */
   deferred?: boolean;
+  timedOut?: boolean;
   status?: number;
   inputTokens?: number;
   outputTokens?: number | null;

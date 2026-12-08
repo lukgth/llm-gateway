@@ -24,6 +24,7 @@ export interface PostOpts {
   maxBytes?: number;
   /** Optional outbound proxy agent (SOCKS5/HTTP); omit for a direct connection. */
   agent?: http.Agent | https.Agent;
+  onHeaders?: () => void;
 }
 
 const DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
@@ -57,6 +58,7 @@ export function requestJson(opts: PostOpts): Promise<JsonResponse> {
         ...(opts.agent ? { agent: opts.agent } : {}),
       },
       (res) => {
+        opts.onHeaders?.();
         const chunks: Buffer[] = [];
         let size = 0;
         let aborted = false;

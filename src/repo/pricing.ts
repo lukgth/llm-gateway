@@ -78,13 +78,23 @@ export function deletePricing(db: DB, alias: string): boolean {
 // fall back to the cached rate - so reads and writes cost the same unless a
 // distinct write price is configured. Any missing required rate makes the
 // whole row's cost null (no partial estimates).
-export function computeCostUsd(
+export interface CostBreakdownUsd {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  total: number;
+}
+
+/** Per-bucket cost. Buckets are exclusive (input excludes cached and cache
+ *  writes), matching how usage is exported to Langfuse. */
+export function computeCostBreakdownUsd(
   pricing: ModelPricing | null | undefined,
   inputTokens: number | null,
   outputTokens: number | null,
   cachedTokens: number | null,
   cacheWriteTokens: number | null = null,
-): number | null {
+): CostBreakdownUsd | null {
   if (!pricing) return null;
   const { promptPer1m, completionPer1m, cachedPer1m, cacheWritePer1m } =
     pricing;
@@ -97,11 +107,39 @@ export function computeCostUsd(
   const inputBillable = Math.max(0, (inputTokens ?? 0) - cached - cacheWrite);
   const output = outputTokens ?? 0;
 
+  const input = (inputBillable * promptPer1m) / 1_000_000;
+  const out = (output * completionPer1m) / 1_000_000;
+  const cacheRead = (cached * cachedRate) / 1_000_000;
+  const write = (cacheWrite * writeRate) / 1_000_000;
+  return {
+    input,
+    output: out,
+    cacheRead,
+    cacheWrite: write,
+    // One division, as before: summing the rounded parts drifts in the last bit.
+    total:
+      (inputBillable * promptPer1m +
+        cached * cachedRate +
+        cacheWrite * writeRate +
+        output * completionPer1m) /
+      1_000_000,
+  };
+}
+
+export function computeCostUsd(
+  pricing: ModelPricing | null | undefined,
+  inputTokens: number | null,
+  outputTokens: number | null,
+  cachedTokens: number | null,
+  cacheWriteTokens: number | null = null,
+): number | null {
   return (
-    (inputBillable * promptPer1m +
-      cached * cachedRate +
-      cacheWrite * writeRate +
-      output * completionPer1m) /
-    1_000_000
+    computeCostBreakdownUsd(
+      pricing,
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      cacheWriteTokens,
+    )?.total ?? null
   );
 }

@@ -184,32 +184,64 @@ function capForAllowance(lengths: number[], allowance: number): number {
   return lo;
 }
 
-// Trace strategy: keep every message and shorten the longest strings just enough
-// to fit, so the exported trace always carries the full conversation structure.
+// Trace strategy: keep every message and shorten the longest strings to fit.
 function packShrunk(value: unknown, budget: ContentBudget): string {
   const whole = stringify(applyCap(value, budget.maxString));
   if (whole !== null && measure(whole, budget.unit) <= budget.maxBlob)
     return whole;
 
+  // Keep tool definitions whole when they fit with the conversation skeleton.
+  if (
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Array.isArray((value as RequestDistill).tools)
+  ) {
+    const { tools, ...rest } = value as RequestDistill;
+    const packed = shrinkStrings(
+      rest,
+      budget,
+      applyCap(tools, budget.maxString),
+    );
+    if (packed !== null) return packed;
+  }
+  return shrinkStrings(value, budget) ?? truncatedMarker(whole ?? "", budget);
+}
+
+function shrinkStrings(
+  value: unknown,
+  budget: ContentBudget,
+  tools?: unknown,
+): string | null {
+  const serialize = (cap: number) => {
+    const capped = applyCap(value, cap);
+    if (tools !== undefined) (capped as RequestDistill).tools = tools;
+    return stringify(capped);
+  };
   // The budget left for string content is what the same tree occupies with every
   // string emptied. Markers and JSON escaping are not in that estimate, so the
   // remaining overshoot is subtracted and the cap re-solved (at most a few
   // times; the tree is serialized only on overflow).
-  const empty = stringify(applyCap(value, 0)) ?? "";
-  const lengths = stringLengths(value);
+  const empty = serialize(0);
+  if (empty === null) return null;
   let allowance = budget.maxBlob - measure(empty, budget.unit);
+  if (allowance < 0) return null;
+  const lengths = stringLengths(value);
   let cap = 0;
-  let raw = empty;
   for (let round = 0; round < 3 && allowance > 0; round++) {
-    const next = Math.max(SHRINK_FLOOR, capForAllowance(lengths, allowance));
+    const next = Math.min(
+      budget.maxString,
+      Math.max(SHRINK_FLOOR, capForAllowance(lengths, allowance)),
+    );
     if (round > 0 && next >= cap) break;
     cap = next;
-    raw = stringify(applyCap(value, cap)) ?? "";
+    const raw = serialize(cap);
+    if (raw === null) return null;
     const over = measure(raw, budget.unit) - budget.maxBlob;
     if (over <= 0) return raw;
     allowance -= over;
   }
-  return truncatedMarker(raw, budget);
+  return measure(empty, budget.unit) <= budget.maxBlob ? empty : null;
 }
 
 /** Serialize a distilled payload for one sink. */
@@ -317,6 +349,7 @@ export function distillRequest(body: Record<string, unknown>): RequestDistill {
   // Responses API uses `input` + `instructions` instead of messages/system.
   const input =
     body.input !== undefined ? summarizeContent(body.input) : undefined;
+  const tools = summarizeTools(body.tools);
 
   return {
     model: body.model,
@@ -329,9 +362,7 @@ export function distillRequest(body: Record<string, unknown>): RequestDistill {
       : {}),
     ...(messages ? { messages } : {}),
     ...(input !== undefined ? { input } : {}),
-    ...(summarizeTools(body.tools)
-      ? { tools: summarizeTools(body.tools) }
-      : {}),
+    ...(tools !== undefined ? { tools } : {}),
     ...(body.tool_choice !== undefined
       ? { tool_choice: body.tool_choice }
       : {}),

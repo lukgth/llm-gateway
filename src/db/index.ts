@@ -173,6 +173,10 @@ CREATE TABLE IF NOT EXISTS request_logs (
   cached_tokens INTEGER,
   cache_write_tokens INTEGER,
   latency_ms    INTEGER,
+  ttft_ms       INTEGER,
+  trace_id      TEXT,
+  outcome       TEXT,
+  failed_over   INTEGER,
   client        TEXT,
   path          TEXT,
   stream        INTEGER NOT NULL DEFAULT 0,
@@ -508,6 +512,10 @@ function migrate(db: DB): void {
   addColumnIfMissing(db, "request_logs", "debug_response", "TEXT");
   addColumnIfMissing(db, "request_logs", "upstream_key_hash", "TEXT");
   addColumnIfMissing(db, "request_logs", "upstream_key_mask", "TEXT");
+  addColumnIfMissing(db, "request_logs", "ttft_ms", "INTEGER");
+  addColumnIfMissing(db, "request_logs", "trace_id", "TEXT");
+  addColumnIfMissing(db, "request_logs", "outcome", "TEXT");
+  addColumnIfMissing(db, "request_logs", "failed_over", "INTEGER");
   // Per-group request counter. Each usage_breakdown row aggregates many requests
   // for one (key, day, model, provider); without this column COUNT(*) is always
   // 1 (one row per group). Backfilled to 1 for existing rows; rebuild-from-logs

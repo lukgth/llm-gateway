@@ -35,11 +35,7 @@ import type { KeyPick } from "./key-health";
 import type { ProviderCredentialService } from "../services/provider-credentials";
 import { tracingConfigFromSettings } from "../tracing/otlp";
 import { OtlpHttpSink } from "../tracing/sink";
-import {
-  createTraceContext,
-  isSampled,
-  buildTraceSpans,
-} from "../tracing/span";
+import { createTraceContext, isSampled } from "../tracing/span";
 import type { TraceSink, TraceStatus, TraceTestResult } from "../tracing/types";
 
 export interface GatewayRequest extends Request {
@@ -413,36 +409,16 @@ export class GatewayRouter {
         ctx.reservedTokens = 0;
       });
       // Don't let an async rejection escape Express's sync handler.
+      const startedAt = trace?.startedAtMs ?? Date.now();
       this.engine.forward(req, res, ctx).catch((err) => {
         this.logger.error("engine_unhandled", { err: (err as Error).message });
-        // Safety net for sampled traces: the engine emits trace spans when it
-        // writes the request log, which a crash skips. Emit what was collected
-        // so far; emitted guards against a second emit after a partial settle.
-        if (trace && !trace.emitted && this.tracing) {
-          trace.emitted = true;
-          try {
-            this.tracing.enqueue(
-              buildTraceSpans(ctx, {
-                providerId: null,
-                providerName: null,
-                upstreamModel: null,
-                status: 500,
-                inputTokens: null,
-                outputTokens: null,
-                cachedTokens: null,
-                cacheWriteTokens: null,
-                costUsd: null,
-                error: (err as Error).message,
-                latencyMs: Date.now() - trace.startedAtMs,
-                requestContent: null,
-                responseContent: null,
-              }),
-            );
-          } catch (emitErr) {
-            this.logger.warn("trace_emit_failed", {
-              err: (emitErr as Error).message,
-            });
-          }
+        if (!trace?.emitted && !ctx.observation?.logged) {
+          this.engine.recordUnhandled(
+            ctx,
+            res.headersSent ? res.statusCode : 500,
+            (err as Error).message,
+            startedAt,
+          );
         }
         if (!res.headersSent) {
           res.status(500).json({
