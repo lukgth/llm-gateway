@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { CostBreakdownUsd } from "../repo/pricing";
 import type { ForwardContext } from "../gateway/engine-support/types";
 import { randomHex } from "./otlp";
@@ -35,7 +36,104 @@ export function appendAttempt(
   else trace.attempts.push({ spanId: randomHex(8), ...a });
 }
 
-export function sessionIdFrom(body: Record<string, unknown>): string | null {
+const SESSION_HEADERS = [
+  "x-session-id",
+  "session-id",
+  "session_id",
+  "x-conversation-id",
+  "conversation-id",
+  "conversation_id",
+  "x-omp-session-id",
+  "x-codex-session-id",
+  "x-claude-session-id",
+  "anthropic-session-id",
+] as const;
+
+export function sessionIdFromHeaders(
+  headers: Record<string, string | string[] | undefined> | undefined,
+): string | null {
+  if (!headers) return null;
+  for (const name of SESSION_HEADERS) {
+    const raw = headers[name];
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (trimmed) return trimmed.slice(0, 200);
+  }
+  return null;
+}
+
+function clientSlug(client: string | null | undefined): string {
+  if (!client) return "gateway";
+  const slug = client
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24);
+  return slug || "gateway";
+}
+
+function withClientPrefix(
+  sessionId: string,
+  client: string | null | undefined,
+): string {
+  const slug = clientSlug(client);
+  if (
+    sessionId.startsWith(`${slug}:`) ||
+    sessionId.startsWith(`${slug}-`)
+  ) {
+    return sessionId.slice(0, 200);
+  }
+  return `${slug}:${sessionId}`.slice(0, 200);
+}
+
+function contentSnippet(value: unknown, maxLen: number): string {
+  if (typeof value === "string") return value.slice(0, maxLen);
+  if (value == null) return "";
+  try {
+    return JSON.stringify(value).slice(0, maxLen);
+  } catch {
+    return "";
+  }
+}
+
+function conversationSeed(body: Record<string, unknown>): string | null {
+  const msgs = Array.isArray(body.messages)
+    ? body.messages
+    : Array.isArray(body.input)
+      ? body.input
+      : null;
+  let firstSystem = contentSnippet(body.system ?? body.instructions, 512);
+  let firstUser =
+    typeof body.input === "string" ? body.input.slice(0, 2048) : "";
+  if (msgs) {
+    for (const item of msgs) {
+      if (!item || typeof item !== "object") continue;
+      const m = item as Record<string, unknown>;
+      const role = m.role;
+      if (!firstSystem && (role === "system" || role === "developer")) {
+        firstSystem = contentSnippet(m.content, 512);
+      } else if (!firstUser && role === "user") {
+        firstUser = contentSnippet(m.content, 2048);
+      }
+      if (firstSystem && firstUser) break;
+    }
+  }
+  if (!firstUser) return null;
+  return `${firstSystem}\0${firstUser}`;
+}
+
+export interface SessionIdOptions {
+  headerSessionId?: string | null;
+  scope?: string;
+  client?: string | null;
+}
+
+export function sessionIdFrom(
+  body: Record<string, unknown>,
+  opts?: SessionIdOptions,
+): string | null {
   const metadata = body.metadata as Record<string, unknown> | null | undefined;
   let parsed: unknown;
   if (typeof metadata?.user_id === "string") {
@@ -46,16 +144,33 @@ export function sessionIdFrom(body: Record<string, unknown>): string | null {
     }
   }
   for (const value of [
+    opts?.headerSessionId,
     parsed,
     metadata?.session_id,
+    metadata?.conversation_id,
+    body.session_id,
+    body.conversation_id,
     body.prompt_cache_key,
     body.user,
   ]) {
     if (typeof value !== "string") continue;
     const trimmed = value.trim();
-    if (trimmed) return trimmed.slice(0, 200);
+    if (trimmed) {
+      return opts?.client !== undefined
+        ? withClientPrefix(trimmed, opts.client)
+        : trimmed.slice(0, 200);
+    }
   }
-  return null;
+  const seed = conversationSeed(body);
+  if (!seed) return null;
+  const scope = opts?.scope ?? "";
+  const digest = createHash("sha256")
+    .update(scope)
+    .update("\0")
+    .update(seed)
+    .digest("hex")
+    .slice(0, 16);
+  return withClientPrefix(digest, opts?.client);
 }
 
 interface GenerationResult {
@@ -135,7 +250,11 @@ export function buildTraceSpans(
     "gateway.key_owner": ctx.apiKey?.userName,
     "gateway.model_alias": ctx.alias,
     "gateway.client": ctx.client,
-    "session.id": sessionIdFrom(ctx.requestBody),
+    "session.id": sessionIdFrom(ctx.requestBody, {
+      headerSessionId: ctx.headerSessionId,
+      scope: ctx.apiKey?.id ?? ctx.apiKey?.userId ?? ctx.client ?? undefined,
+      client: ctx.client,
+    }),
   });
   const spans = trace.attempts.map<SpanDraft>((a, i) => {
     const ok = a.outcome === "ok";

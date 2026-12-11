@@ -35,7 +35,7 @@ import type { KeyPick } from "./key-health";
 import type { ProviderCredentialService } from "../services/provider-credentials";
 import { tracingConfigFromSettings } from "../tracing/otlp";
 import { OtlpHttpSink } from "../tracing/sink";
-import { createTraceContext, isSampled } from "../tracing/span";
+import { createTraceContext, isSampled, sessionIdFromHeaders } from "../tracing/span";
 import type { TraceSink, TraceStatus, TraceTestResult } from "../tracing/types";
 
 export interface GatewayRequest extends Request {
@@ -380,6 +380,7 @@ export class GatewayRouter {
         reservedTokens: gw.__reservedTokens ?? 0,
         isStream: body.stream === true,
         client: detectClient(req),
+        headerSessionId: sessionIdFromHeaders(req.headers),
         debug: settings.debugLogging === true,
         trace,
         capture:

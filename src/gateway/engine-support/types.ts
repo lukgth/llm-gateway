@@ -92,6 +92,8 @@ export interface ForwardContext {
   reservedTokens: number;
   isStream: boolean;
   client: string | null;
+  /** Explicit session/conversation id from incoming HTTP headers (if any). */
+  headerSessionId?: string | null;
   /** When true, capture distilled request/response payloads for the debug view.
    *  Read once per request from settings.debugLogging. */
   debug: boolean;

@@ -51,7 +51,7 @@ const RULES: ClientRule[] = [
   { pattern: /anthropic-sdk|@anthropic-ai/, name: "anthropic sdk" },
   { pattern: /openai-python|openai-node|openai\//, name: "openai sdk" },
   { pattern: /\bcurl\b/, name: "curl" },
-  { pattern: /python-requests|python-httpx|\bhttpx\b|aiohttp/, name: "python" },
+  { pattern: /python-requests|python-httpx|python-urllib|urllib3|\bhttpx\b|aiohttp/, name: "python" },
   { pattern: /node-fetch|undici|axios/, name: "node" },
   { pattern: /postman/, name: "postman" },
   { pattern: /insomnia/, name: "insomnia" },

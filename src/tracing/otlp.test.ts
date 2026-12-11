@@ -7,7 +7,7 @@ import {
   spanObject,
   type OtlpConfig,
 } from "./otlp";
-import { sessionIdFrom } from "./span";
+import { sessionIdFrom, sessionIdFromHeaders } from "./span";
 import type { SpanDraft } from "./types";
 
 interface EncodedSpan {
@@ -328,4 +328,51 @@ test("Langfuse trace-level attributes are written on attempt spans too", () => {
   assert.equal(attrs["langfuse.observation.level"], "WARNING");
   assert.equal(attrs["langfuse.observation.status_message"], "HTTP 499");
   assert.equal(attrs["langfuse.observation.model.name"], undefined);
+});
+
+test("sessionIdFrom differentiates by client and derives stable multi-turn fallback", () => {
+  assert.equal(
+    sessionIdFromHeaders({ "x-session-id": "  sess-123  " }),
+    "sess-123",
+  );
+  assert.equal(
+    sessionIdFrom(
+      { messages: [{ role: "user", content: "hello" }] },
+      { headerSessionId: "abc", client: "claude code" },
+    ),
+    "claude-code:abc",
+  );
+  const turn1 = sessionIdFrom(
+    {
+      messages: [
+        { role: "system", content: "You are helpful" },
+        { role: "user", content: "fix the bug" },
+      ],
+    },
+    { scope: "k1", client: "omp" },
+  );
+  const turn2 = sessionIdFrom(
+    {
+      messages: [
+        { role: "system", content: "You are helpful" },
+        { role: "user", content: "fix the bug" },
+        { role: "assistant", content: "sure" },
+        { role: "user", content: "now run tests" },
+      ],
+    },
+    { scope: "k1", client: "omp" },
+  );
+  const otherClient = sessionIdFrom(
+    {
+      messages: [
+        { role: "system", content: "You are helpful" },
+        { role: "user", content: "fix the bug" },
+      ],
+    },
+    { scope: "k1", client: "python" },
+  );
+  assert.match(turn1 ?? "", /^omp:[0-9a-f]{16}$/);
+  assert.equal(turn1, turn2);
+  assert.match(otherClient ?? "", /^python:[0-9a-f]{16}$/);
+  assert.notEqual(turn1, otherClient);
 });
